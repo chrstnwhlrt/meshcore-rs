@@ -465,6 +465,29 @@ fn a_notify_session_another_program_kept_is_refused() {
 }
 
 #[test]
+fn notifications_bluez_left_on_refuse_until_the_device_is_removed() {
+    // BlueZ shows a session only through Notifying, which it can leave on
+    // after a session failed
+    run(
+        notifications_bluez_left_on_refuse_until_the_device_is_removed,
+        async |bluez| {
+            bluez.notifying_left_on();
+            // and again: no wait ends it
+            for _ in 0..2 {
+                let reason = in_use(paired().connect().await);
+                assert!(reason.contains("still gets the notifications"), "{reason}");
+            }
+            // removed from BlueZ, the device is paired again and connects
+            bluez.remove();
+            let mc = with_pin(123_456);
+            mc.connect().await.unwrap();
+            works(&mc).await;
+            assert!(bluez.paired());
+        },
+    );
+}
+
+#[test]
 fn frames_come_once_over_a_link_that_came_back() {
     // the client ends the notify session of a link as the link ends (meshcore_py
     // before 2.3.20 left it behind, through bleak's bus connection of each

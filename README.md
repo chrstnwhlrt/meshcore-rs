@@ -180,9 +180,13 @@ when another program that still runs kept the notify session of a link that
 dropped, as meshcore_py did before 2.3.20: BlueZ keeps such a session until its
 program stops it or ends, and turns it on again with the next link, so each
 frame would come once for each session. The library ends its own sessions with
-their links, a connect given up halfway included. When a program has just let
-go of the device, BlueZ shows the link as connected for 2 s more but no longer
-serves it, so the library waits for that link to go and connects anew.
+their links, a connect given up halfway included. Such a session shows only in
+BlueZ's `Notifying` property, which in rare cases stays on after a session
+failed, with nobody left to get the frames. Connecting is refused then too,
+until the device is removed from BlueZ (and paired again) or BlueZ restarts.
+When a program has just let go of the device, BlueZ shows the link as connected
+for 2 s more but no longer serves it, so the library waits for that link to go
+and connects anew.
 
 BlueZ keeps a link up after its program is gone, and the device does not
 advertise meanwhile. So call `disconnect` before the program ends; it waits the
@@ -341,8 +345,9 @@ own, such as a lost link. A frame or remote answer the library cannot read is
 logged with meshcore_py's error line for it, also where meshcore_py logs
 nothing at that level (it fills in zeros for the missing bytes or skips the
 frame). A status or subscription answer, for which meshcore_py has no such
-line, and a sensor's push cut short, which it reads with the bytes there are,
-get one in the form of those (`Error parsing binary STATUS response: ...`).
+line, and a push cut short of a subscription made with `telemetry_subscribe`,
+which it reads with the bytes there are, get one in the form of those
+(`Error parsing binary STATUS response: ...`).
 
 ## Differences from meshcore_py
 
@@ -526,13 +531,13 @@ meshcore_py leaves a gap:
   reports such an answer with the bytes there are, an empty key included. A
   subscription answer without the 2 bytes of its expiry ends
   `req_subscribe_sync` with `invalid_frame_length`, where meshcore_py reads
-  zeros for the missing bytes, and a sensor's push that ends within the 4
-  bytes of the sensor's clock comes only as its raw `BinaryResponse`, where
-  meshcore_py reads the clock from the bytes there are and reports no
-  readings. `get_allowed_repeat_freq` leaves out a last
-  frequency pair that is cut short, and a contact list whose `lastmod` at the
-  end is cut short ends with the `lastmod` 0; meshcore_py fills in zeros for
-  the missing bytes of both.
+  zeros for the missing bytes. A push of a subscription made with
+  `telemetry_subscribe` that ends within the 4 bytes of the sensor's clock
+  comes only as its raw `BinaryResponse`, where meshcore_py reads the clock
+  from the bytes there are and reports no readings. `get_allowed_repeat_freq`
+  leaves out a last frequency pair that is cut short, and a contact list whose
+  `lastmod` at the end is cut short ends with the `lastmod` 0; meshcore_py
+  fills in zeros for the missing bytes of both.
 - A trace whose path is no whole number of hops (one another node built; the
   device refuses to send such a path) is read as the firmware sends it: all
   hash bytes, an SNR for each whole hop, then the final SNR. meshcore_py reads
@@ -668,9 +673,9 @@ meshcore_py leaves a gap:
   connected to fails with `Error::DeviceInUse`; meshcore_py joins that link,
   and both programs then get each other's frames, each frame twice (BlueZ
   notifies once for each program's session). The library cannot tell when
-  another program joins its own link that way. It also refuses a device whose notify session
-  another program kept from a link that dropped, where meshcore_py connects
-  and gets each frame twice.
+  another program joins its own link that way. It also refuses a device whose
+  notify session another program kept from a link that dropped, where
+  meshcore_py connects and gets each frame twice.
 - Over BLE, a device that is not paired needs the PIN, and one that forgot
   its pairing (flashed anew) is paired again with it. meshcore_py leaves the
   pairing to the desktop's agent (bleak gets no PIN from it) and does not pair

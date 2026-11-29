@@ -21,7 +21,10 @@
 //! is connecting to the device, connecting fails with [`Error::DeviceInUse`].
 //! So it does when another program still running kept the notify session of
 //! a link that dropped, which BlueZ turns on again with the next link: each
-//! frame would come once for each session. When a program lets go of a device,
+//! frame would come once for each session. Such a session shows only in the TX
+//! characteristic's `Notifying`, which BlueZ in rare cases leaves on after a
+//! session failed; until the device is removed from BlueZ or BlueZ restarts,
+//! connecting is refused then too. When a program lets go of a device,
 //! BlueZ shows the link as connected for 2 s more but no longer serves it;
 //! connecting then waits for that link to go and connects anew.
 

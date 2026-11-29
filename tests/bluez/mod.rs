@@ -421,6 +421,16 @@ impl Bluez {
         state.set(&self.0.bus, TX, CHARACTERISTIC_1, "Notifying", notifying);
     }
 
+    /// `BlueZ` left `Notifying` on with no session left, as after a session
+    /// whose registration failed (`register_notify_cb` and `register_notify`
+    /// drop it without `update_notifying`).
+    pub fn notifying_left_on(&self) {
+        let mut state = self.state();
+        assert!(state.notified.is_empty());
+        let notifying = Value::Bool(true);
+        state.set(&self.0.bus, TX, CHARACTERISTIC_1, "Notifying", notifying);
+    }
+
     /// The frames written to the companion so far.
     pub fn written(&self) -> Vec<Vec<u8>> {
         self.state().written.clone()

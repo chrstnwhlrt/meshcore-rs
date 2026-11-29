@@ -467,7 +467,10 @@ impl MeshCore {
     /// tag is bound when the sensor's answer grants the subscription (an
     /// expiry over 0), before any later frame is read, so a push right behind
     /// the answer is read too. An answer that comes after this call gave up
-    /// waiting binds nothing, as in meshcore_py.
+    /// waiting binds nothing, as in meshcore_py. A push carries only its tag,
+    /// so the key prefix in [`PushedTelemetry`](crate::PushedTelemetry) is the
+    /// one of the last subscription granted with that tag: give each
+    /// subscription a push tag of its own.
     pub async fn telemetry_subscribe<'a>(
         &self,
         dst: &PublicKey,

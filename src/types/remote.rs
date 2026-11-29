@@ -71,7 +71,9 @@ pub struct PushedTelemetry {
 /// replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryResponse {
-    /// The tag: the `expected_ack` of the request's [`SentInfo`](crate::SentInfo).
+    /// The tag: the `expected_ack` of the request's [`SentInfo`](crate::SentInfo),
+    /// or for a sensor's push its subscription's push tag, as
+    /// `u32::from_le_bytes(push_tag)`.
     pub tag: u32,
     /// The answer after the tag, with the zeros that fill the cipher's last
     /// 16-byte block.

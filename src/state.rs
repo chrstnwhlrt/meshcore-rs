@@ -1676,6 +1676,36 @@ mod tests {
     }
 
     #[test]
+    fn a_push_tag_granted_again_goes_to_the_later_node() {
+        // a push carries only its tag, the node comes from the subscription
+        let push_tag = [0xaa, 0xbb, 0xcc, 0xdd];
+        let mut state = State::new();
+        for (sent_tag, prefix) in [(0x100u32, [1; 6]), (0x101, [2; 6])] {
+            state.prepared = Some(PreparedRequest {
+                kind: RequestKind::Binary(BinaryReqType::TelemSubscribe),
+                pubkey_prefix: prefix,
+                timeout: None,
+                min_timeout: Duration::ZERO,
+                timeout_factor: 1,
+                neighbours_prefix_len: 0,
+                push_tag: Some(push_tag),
+            });
+            let mut sent = vec![6, 0];
+            sent.extend(sent_tag.to_le_bytes());
+            sent.extend(4000u32.to_le_bytes());
+            state.handle_frame(&sent);
+            let answer = [&[0x8c, 0][..], &sent_tag.to_le_bytes(), &[60, 0, 0, 0]].concat();
+            state.handle_frame(&answer);
+        }
+        let push = [&[0x8c, 0][..], &push_tag, &[0, 0, 0, 0, 1, 116, 0x01, 0x9c]].concat();
+        let events = state.handle_frame(&push);
+        let Event::PushedTelemetry(pushed) = &events[1] else {
+            panic!()
+        };
+        assert_eq!(pushed.pubkey_prefix, [2; 6]);
+    }
+
+    #[test]
     fn another_device_does_not_get_the_state_of_the_one_before() {
         let mut state = State::new();
         state.parser.decrypt_channels = true;
