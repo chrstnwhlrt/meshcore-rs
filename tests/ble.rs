@@ -399,6 +399,28 @@ fn connecting_gives_up_after_its_timeout() {
 }
 
 #[test]
+fn a_client_tried_again_after_an_unanswered_session_start_gets_the_device() {
+    // as meshcore-cli-rs tries again: the device does not answer APP_START,
+    // the client is dropped, and a new one (its own D-Bus connection, which
+    // BlueZ takes for another program) connects right after
+    run(
+        a_client_tried_again_after_an_unanswered_session_start_gets_the_device,
+        async |bluez| {
+            bluez.on_write(|frame| match frame[0] {
+                1 => Reaction::new(vec![], Then::Confirm),
+                _ => answer(frame),
+            });
+            let config = || BleConfig::new(ADDRESS);
+            let first = MeshCore::create_ble(config(), Options::default()).await;
+            assert!(matches!(first, Err(Error::Timeout)), "{first:?}");
+            bluez.on_write(answer);
+            let second = MeshCore::create_ble(config(), Options::default()).await;
+            works(&second.unwrap()).await;
+        },
+    );
+}
+
+#[test]
 fn a_link_of_another_program_is_left_alone() {
     run(a_link_of_another_program_is_left_alone, async |bluez| {
         let other = connected().await;
