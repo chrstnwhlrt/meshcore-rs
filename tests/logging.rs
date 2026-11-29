@@ -571,7 +571,7 @@ async fn unreadable_push() {
     mc.connect().await.unwrap();
     let key = PublicKey::new(KEY);
     let options = RequestOptions::default();
-    mc.telemetry_subscribe(&key, [1, 2, 3, 4], 60, &[1, 103, 10], options)
+    mc.telemetry_subscribe(&key, 60, &[1, 103, 10], Some([1, 2, 3, 4]), options)
         .await
         .unwrap();
     let mut events = mc.subscribe();

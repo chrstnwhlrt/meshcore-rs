@@ -200,6 +200,10 @@ pub struct SensorSubscription {
     pub expiry_secs: u16,
     /// The region the pushes will be scoped to.
     pub scope: String,
+    /// The push tag of a subscription made with
+    /// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe)
+    /// that the sensor granted.
+    pub push_tag: Option<[u8; 4]>,
 }
 
 /// A repeater's name and owner info (anonymous `Owner` request).

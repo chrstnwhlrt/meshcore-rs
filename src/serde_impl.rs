@@ -805,9 +805,12 @@ impl Serialize for AnonOwner {
 
 impl Serialize for SensorSubscription {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut m = s.serialize_map(Some(2))?;
+        let mut m = s.serialize_map(None)?;
         m.serialize_entry("expiry_secs", &self.expiry_secs)?;
         m.serialize_entry("scope", &self.scope)?;
+        if let Some(push_tag) = self.push_tag {
+            m.serialize_entry("push_tag", &hex(push_tag))?;
+        }
         m.end()
     }
 }

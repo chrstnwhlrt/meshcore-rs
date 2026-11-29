@@ -208,7 +208,8 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
     // a type the firmware does not know (pycayennelpp: 3 bytes), the value
     // rounded to the type's step (meshcore_py cuts off the rest of a float
     // multiplication: 0.29 V gives 28 steps). A value outside the type's range
-    // and a type of three values, which the sensor reads as one, are refused.
+    // and a type of three values other than GPS, which the sensor reads as
+    // one, are refused.
     (
         "subscribe_deltas_humidity",
         &[
@@ -246,7 +247,7 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
     (
         "subscribe_deltas_three_values",
         &[
-            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e000b0188082bcc01863c0004b0",
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e00080171006400640064",
         ],
         &[],
     ),
@@ -480,6 +481,9 @@ const RAISED: &[(&str, &str)] = &[
     ("subscribe_deltas_below_zero", "ValueError"),
     ("subscribe_deltas_not_a_number", "ValueError"),
     ("subscribe_deltas_too_long", "ValueError"),
+    // a GPS distance below 0 or beyond the 4 bytes of mm
+    ("subscribe_deltas_gps_below_zero", "OverflowError"),
+    ("subscribe_deltas_gps_too_far", "OverflowError"),
 ];
 
 /// A subscription with these min deltas, as the cases `subscribe_deltas*`
@@ -781,7 +785,7 @@ async fn act(case: &str, mc: &MeshCore) {
         }
         // a MinDelta holds one value
         "subscribe_deltas_three_values" => {
-            subscribe(mc, &[MinDelta::new(1, LppType::Gps, 53.55)]).await;
+            subscribe(mc, &[MinDelta::new(1, LppType::Accelerometer, 0.1)]).await;
         }
         "subscribe_deltas_below_zero" => {
             subscribe(mc, &[MinDelta::new(1, LppType::Voltage, -0.01)]).await;
@@ -794,6 +798,12 @@ async fn act(case: &str, mc: &MeshCore) {
                 .map(|channel| MinDelta::new(channel, LppType::Temperature, 0.5))
                 .collect();
             subscribe(mc, &deltas).await;
+        }
+        "subscribe_deltas_gps_below_zero" => {
+            subscribe(mc, &[MinDelta::new(2, LppType::Gps, -1.0)]).await;
+        }
+        "subscribe_deltas_gps_too_far" => {
+            subscribe(mc, &[MinDelta::new(2, LppType::Gps, 4_294_967.296)]).await;
         }
         "add_contact" => drop(mc.add_contact(&new_contact("New")).await),
         // the latter with a device that refuses the hash mode query
@@ -954,10 +964,18 @@ async fn act(case: &str, mc: &MeshCore) {
         "subscribe_deltas_negative" => {
             subscribe(mc, &[MinDelta::new(1, LppType::Temperature, -1.0)]).await;
         }
+        "subscribe_deltas_gps" => subscribe(mc, &[MinDelta::new(2, LppType::Gps, 25.0)]).await,
+        "subscribe_deltas_gps_rounding" => {
+            let deltas = [
+                MinDelta::new(2, LppType::Gps, 0.0125),
+                MinDelta::new(1, LppType::DigitalInput, 1.0),
+            ];
+            subscribe(mc, &deltas).await;
+        }
         "telemetry_subscribe" => {
             let deltas = [MinDelta::new(1, LppType::Temperature, 0.5)];
             drop(
-                mc.telemetry_subscribe(&key, [1, 2, 3, 4], 600, &deltas, options)
+                mc.telemetry_subscribe(&key, 600, &deltas, Some([1, 2, 3, 4]), options)
                     .await,
             );
         }

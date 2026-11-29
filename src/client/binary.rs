@@ -94,17 +94,29 @@ impl Drop for FloodAgain {
     }
 }
 
-/// Leaves a subscription's push tag unbound when the sensor's grant comes
-/// after the call gave up waiting, or was dropped, as in meshcore_py (which
-/// registers it only when its call has the answer).
-struct UnbindPushTag<'a> {
-    client: &'a MeshCore,
-    push_tag: [u8; 4],
+/// Min deltas as a subscription sends them: encoded, 3 to 14 bytes.
+fn encoded_min_deltas(min_deltas: MinDeltas<'_>) -> Result<Vec<u8>> {
+    let encoded = min_deltas.encode()?;
+    if !(3..=14).contains(&encoded.len()) {
+        return Err(Error::invalid("min_deltas must be 3 to 14 bytes"));
+    }
+    Ok(encoded)
 }
 
-impl Drop for UnbindPushTag<'_> {
+/// Unbinds the push tag of a subscription that ends without the sensor's
+/// grant: refused, unanswered, failed or given up halfway, as meshcore_py
+/// unbinds it then. An answer that comes later binds nothing.
+struct PushTagBinding<'a> {
+    client: &'a MeshCore,
+    push_tag: [u8; 4],
+    granted: bool,
+}
+
+impl Drop for PushTagBinding<'_> {
     fn drop(&mut self) {
-        self.client.state().unbind_push_tag(self.push_tag);
+        if !self.granted {
+            self.client.state().drop_push_tag(self.push_tag);
+        }
     }
 }
 
@@ -187,8 +199,8 @@ impl MeshCore {
             .await
     }
 
-    /// The same, for a subscription whose push tag is bound when the sensor's
-    /// answer that grants it is read, while this waits for it.
+    /// The same, for a subscription whose push tag the sensor's answer binds
+    /// for the time it grants, or unbinds when it refuses.
     async fn binary_request_binding<T>(
         &self,
         dst: &PublicKey,
@@ -199,10 +211,6 @@ impl MeshCore {
         extract: impl Fn(&Event, u32) -> Option<T>,
     ) -> Result<T> {
         let _mesh = self.inner.mesh_lock.lock().await;
-        let _unbind = push_tag.map(|push_tag| UnbindPushTag {
-            client: self,
-            push_tag,
-        });
         let (sent, events) = self
             .send_binary_raw(dst, request_type, data, options, push_tag)
             .await?;
@@ -454,8 +462,8 @@ impl MeshCore {
         min_deltas: impl Into<MinDeltas<'a>>,
         options: RequestOptions,
     ) -> Result<SensorSubscription> {
-        let min_deltas = min_deltas.into();
-        self.sensor_subscribe(dst, push_tag, duration_secs, min_deltas, options, false)
+        let min_deltas = encoded_min_deltas(min_deltas.into())?;
+        self.sensor_subscribe(dst, push_tag, duration_secs, &min_deltas, options, false)
             .await
     }
 
@@ -463,45 +471,77 @@ impl MeshCore {
     /// [`req_subscribe_sync`](Self::req_subscribe_sync) does, and reads them:
     /// each push comes as [`Event::PushedTelemetry`] too, after the raw
     /// [`Event::BinaryResponse`], until the subscription expires or
-    /// [`req_unsubscribe_sync`](Self::req_unsubscribe_sync) ends it. The push
-    /// tag is bound when the sensor's answer grants the subscription (an
-    /// expiry over 0), before any later frame is read, so a push right behind
-    /// the answer is read too. An answer that comes after this call gave up
-    /// waiting binds nothing, as in meshcore_py. A push carries only its tag,
-    /// so the key prefix in [`PushedTelemetry`](crate::PushedTelemetry) is the
-    /// one of the last subscription granted with that tag: give each
+    /// [`req_unsubscribe_sync`](Self::req_unsubscribe_sync) ends it. Without
+    /// a push tag a random one is taken that no request or subscription
+    /// waits under; the answer gives the tag when the sensor grants the
+    /// subscription ([`SensorSubscription::push_tag`]).
+    ///
+    /// As in meshcore_py, the push tag is bound as the request goes out, for
+    /// the time asked for, so a push that overtakes the answer is read too.
+    /// The answer binds it for the time the sensor grants, which may be less;
+    /// a refusal, no answer, a failure or the call given up halfway unbinds
+    /// it, and an answer that comes after binds nothing. A push carries only
+    /// its tag, so the key prefix in [`PushedTelemetry`](crate::PushedTelemetry)
+    /// is the one of the last subscription with that tag: give each
     /// subscription a push tag of its own.
     pub async fn telemetry_subscribe<'a>(
         &self,
         dst: &PublicKey,
-        push_tag: [u8; 4],
         duration_secs: u16,
         min_deltas: impl Into<MinDeltas<'a>>,
+        push_tag: Option<[u8; 4]>,
         options: RequestOptions,
     ) -> Result<SensorSubscription> {
-        let min_deltas = min_deltas.into();
-        self.sensor_subscribe(dst, push_tag, duration_secs, min_deltas, options, true)
-            .await
+        let min_deltas = encoded_min_deltas(min_deltas.into())?;
+        let mut binding = {
+            let mut state = self.state();
+            let push_tag = match push_tag {
+                Some(push_tag) => {
+                    state.bind_push_tag(push_tag, dst.prefix(), duration_secs);
+                    push_tag
+                }
+                None => state.bind_free_push_tag(dst.prefix(), duration_secs),
+            };
+            PushTagBinding {
+                client: self,
+                push_tag,
+                granted: false,
+            }
+        };
+        let mut subscription = self
+            .sensor_subscribe(
+                dst,
+                binding.push_tag,
+                duration_secs,
+                &min_deltas,
+                options,
+                true,
+            )
+            .await?;
+        if subscription.expiry_secs > 0 {
+            binding.granted = true;
+            subscription.push_tag = Some(binding.push_tag);
+        }
+        Ok(subscription)
     }
 
+    /// Sends a subscription with min deltas already encoded; `bind` lets the
+    /// sensor's answer bind the push tag or unbind it.
     async fn sensor_subscribe(
         &self,
         dst: &PublicKey,
         push_tag: [u8; 4],
         duration_secs: u16,
-        min_deltas: MinDeltas<'_>,
+        min_deltas: &[u8],
         options: RequestOptions,
         bind: bool,
     ) -> Result<SensorSubscription> {
-        let min_deltas = min_deltas.encode()?;
-        if !(3..=14).contains(&min_deltas.len()) {
-            return Err(Error::invalid("min_deltas must be 3 to 14 bytes"));
-        }
         let mut data = push_tag.to_vec();
         data.extend_from_slice(&duration_secs.to_le_bytes());
         data.push(0);
+        // 3 to 14 bytes
         data.push(min_deltas.len() as u8);
-        data.extend_from_slice(&min_deltas);
+        data.extend_from_slice(min_deltas);
         let answer = self
             .binary_request_binding(
                 dst,
@@ -529,6 +569,7 @@ impl MeshCore {
             scope: lossy_ignore(answer.get(4..).unwrap_or_default())
                 .trim_end_matches('\0')
                 .to_string(),
+            push_tag: None,
         })
     }
 

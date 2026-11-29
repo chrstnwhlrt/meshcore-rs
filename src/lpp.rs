@@ -490,9 +490,13 @@ pub struct MinDelta {
     /// The reading's channel (1 is the sensor itself).
     pub channel: u8,
     /// The reading's type: one of a single value, as the sensor compares one
-    /// number per reading (not colour, accelerometer, gyrometer or GPS).
+    /// number per reading, or GPS (see `value`); not colour, accelerometer or
+    /// gyrometer.
     pub lpp_type: LppType,
-    /// The least change, in the type's unit (°C, V, ...).
+    /// The least change, in the type's unit (°C, V, ...). For GPS it is the
+    /// least distance moved, in metres, which a sensor with movement
+    /// detection compares with the distance from its last position (firmware
+    /// after 1.18.0; 1.18.0 reads the bytes as one number).
     pub value: f64,
 }
 
@@ -509,9 +513,29 @@ impl MinDelta {
     }
 
     /// Appends channel, type and the value as the sensor reads them, in the
-    /// firmware's layout, rounded to the type's step.
+    /// firmware's layout, rounded to the type's step (halves to even, as
+    /// meshcore_py rounds a GPS distance).
     fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
         let name = self.lpp_type.name();
+        if self.lpp_type == LppType::Gps {
+            // The sensor reads the first 4 bytes of the reading's 9 as a
+            // distance (LPP_DISTANCE, unsigned, in mm) and skips the rest.
+            let mm = (self.value * 1000.0).round_ties_even();
+            // not a number fails the range too
+            if !(0.0..=f64::from(u32::MAX)).contains(&mm) {
+                return Err(Error::invalid(format!(
+                    "a gps min delta is a distance from 0 to {} m, not {}",
+                    f64::from(u32::MAX) / 1000.0,
+                    self.value
+                )));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let mm = mm as u32;
+            out.extend_from_slice(&[self.channel, self.lpp_type.code()]);
+            out.extend_from_slice(&mm.to_be_bytes());
+            out.extend_from_slice(&[0; 5]);
+            return Ok(());
+        }
         if self.lpp_type.layout().sizes.len() > 1 {
             return Err(Error::invalid(format!(
                 "a min delta has one value, a {name} reading has three"
@@ -526,7 +550,7 @@ impl MinDelta {
         } else {
             (0.0, 2f64.powi(bits) - 1.0)
         };
-        let steps = (self.value * multiplier).round();
+        let steps = (self.value * multiplier).round_ties_even();
         // not a number fails the range too
         if !(min..=max).contains(&steps) {
             return Err(Error::invalid(format!(
@@ -563,8 +587,8 @@ impl MinDeltas<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a reading of a type with three values, or
-    /// a value outside the type's range or no number.
+    /// [`Error::InvalidArgument`] for a reading of colour, accelerometer or
+    /// gyrometer, or a value outside the type's range or no number.
     pub fn encode(&self) -> Result<Vec<u8>> {
         match self {
             Self::Encoded(bytes) => Ok(bytes.to_vec()),
@@ -769,6 +793,12 @@ mod tests {
             MinDeltas::from(&[1u8, 103, 10]).encode().unwrap(),
             [1, 103, 10]
         );
+        // GPS: the least distance moved, in mm in the first 4 of its 9 bytes
+        let moved = [MinDelta::new(2, LppType::Gps, 25.0)];
+        assert_eq!(encode(&moved), [2, 136, 0, 0, 0x61, 0xa8, 0, 0, 0, 0, 0]);
+        // halves to even, as meshcore_py's round: 0.0005 m is 0.5 mm
+        let half = [MinDelta::new(2, LppType::Gps, 0.0005)];
+        assert_eq!(encode(&half)[2..6], [0, 0, 0, 0]);
     }
 
     #[test]
@@ -780,8 +810,14 @@ mod tests {
             )
         };
         // three values
-        assert!(refused(MinDelta::new(1, LppType::Gps, 1.0)));
         assert!(refused(MinDelta::new(1, LppType::Colour, 1.0)));
+        assert!(refused(MinDelta::new(1, LppType::Accelerometer, 1.0)));
+        assert!(refused(MinDelta::new(1, LppType::Gyrometer, 1.0)));
+        // a distance moved below 0 or beyond 4 bytes of mm
+        assert!(refused(MinDelta::new(1, LppType::Gps, -0.001)));
+        assert!(refused(MinDelta::new(1, LppType::Gps, 4_294_967.296)));
+        assert!(!refused(MinDelta::new(1, LppType::Gps, 4_294_967.295)));
+        assert!(refused(MinDelta::new(1, LppType::Gps, f64::NAN)));
         // outside the range, also below 0 for an unsigned type, and not a number
         assert!(refused(MinDelta::new(1, LppType::Temperature, 3276.8)));
         assert!(refused(MinDelta::new(1, LppType::Temperature, -3276.9)));

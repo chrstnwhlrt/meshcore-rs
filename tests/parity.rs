@@ -55,13 +55,20 @@ fn return_values_serialize_like_meshcore_py() {
         serde_json::to_string(&anon).unwrap(),
         r#"{"name":"Rep 1","owner":"Owner"}"#
     );
-    let subscription = meshcore::SensorSubscription {
+    let mut subscription = meshcore::SensorSubscription {
         expiry_secs: 3600,
         scope: "#hamburg".into(),
+        push_tag: None,
     };
     assert_eq!(
         serde_json::to_string(&subscription).unwrap(),
         r##"{"expiry_secs":3600,"scope":"#hamburg"}"##
+    );
+    // telemetry_subscribe's answer adds the push tag (meshcore_py: its bytes)
+    subscription.push_tag = Some([1, 2, 3, 0xff]);
+    assert_eq!(
+        serde_json::to_string(&subscription).unwrap(),
+        r##"{"expiry_secs":3600,"scope":"#hamburg","push_tag":"010203ff"}"##
     );
     // a fetched message as the event of its kind (frames.hex: the datagram)
     let data = meshcore::ReceivedMessage::ChannelData(meshcore::ChannelData {
@@ -208,9 +215,9 @@ async fn events_serialize_like_meshcore_py() {
     let push_tag = 0xa100_00f0u32.to_le_bytes();
     mc.telemetry_subscribe(
         &key,
-        push_tag,
         3600,
         &[1, 103, 10],
+        Some(push_tag),
         RequestOptions::default(),
     )
     .await

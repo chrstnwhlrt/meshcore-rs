@@ -17,17 +17,17 @@ and keeps its command names, event types and payload fields.
 
 ## Status
 
-The library follows meshcore_py 2.3.20 and the companion protocol of firmware
+The library follows meshcore_py 2.3.22 and the companion protocol of firmware
 1.18.0, including paths with 2 and 3 byte hashes per hop. The parser covers every
 response and push code that firmware sends. A parity test runs the same 75 device
 frames through meshcore_py and through this library, with channel log decryption
 on, a binary request of each kind waiting for its answer and a sensor's push tag
 bound, and compares the JSON of the resulting events; they match except for the
-deliberate fixes listed below. A second one runs 196 cases of commands through
+deliberate fixes listed below. A second one runs 200 cases of commands through
 both, against stand-ins for a device that answer alike (refusing or leaving
 unanswered the same commands where a case says so), and compares the frames
-they write. In 129 cases they write the same frames byte for byte, the random
-nonce of a neighbours request aside (eight of these write none: meshcore_py
+they write. In 133 cases they write the same frames byte for byte, the random
+nonce of a neighbours request aside (ten of these write none: meshcore_py
 raises an error, this library refuses the input). The other 67 show the
 differences listed below.
 The size checks assume frames of 176 bytes, which the firmware takes from 1.16
@@ -530,8 +530,9 @@ meshcore_py leaves a gap:
   firmware's display needs them too) only as its `ControlData`; meshcore_py
   reports such an answer with the bytes there are, an empty key included. A
   subscription answer without the 2 bytes of its expiry ends
-  `req_subscribe_sync` with `invalid_frame_length`, where meshcore_py reads
-  zeros for the missing bytes. A push of a subscription made with
+  `req_subscribe_sync` and `telemetry_subscribe` with `invalid_frame_length`
+  (the latter unbinds the push tag), where meshcore_py reads zeros for the
+  missing bytes. A push of a subscription made with
   `telemetry_subscribe` that ends within the 4 bytes of the sensor's clock
   comes only as its raw `BinaryResponse`, where meshcore_py reads the clock
   from the bytes there are and reports no readings. `get_allowed_repeat_freq`
@@ -608,17 +609,18 @@ meshcore_py leaves a gap:
   table lacks, such as load, in 1 byte. meshcore_py encodes them with
   pycayennelpp's table (humidity 1 byte of 0.5 %, load 3 bytes), so the sensor
   reads such a delta and those after it from the wrong bytes. The value is
-  rounded to the type's step, where meshcore_py cuts off the rest of a float
+  rounded to the type's step, halves to even as meshcore_py rounds a GPS
+  distance, where for the other types it cuts off the rest of a float
   multiplication (0.29 V gives 28 steps). A value outside the type's range is
   refused. meshcore_py raises an error for a negative value of a type without
   sign and for one its bytes cannot hold, but sends a signed value beyond its
   range wrapped around (4000 °C goes out as -2553.6 °C). A type of three
-  values (colour, accelerometer, gyrometer, GPS), which the sensor reads as one
-  number, is refused too; meshcore_py sends the three values.
-- `telemetry_subscribe` binds the push tag when the sensor's answer is read,
-  before any later frame, so a push right behind the answer is read too.
-  meshcore_py registers the tag only once its call has the answer, so a push
-  its reader takes before that comes as `binary_response` only.
+  values other than GPS (colour, accelerometer, gyrometer), which the sensor
+  reads as one number, is refused too; meshcore_py sends the three values.
+- `telemetry_subscribe` binds the push tag for the time the sensor grants, or
+  unbinds it on a refusal, when the answer is read, before any later frame.
+  meshcore_py does so once its call has the answer, so its reader may still
+  take a push right behind a refusal as `pushed_telemetry`.
 - `send_raw_data` takes a hash mode, as `send_channel_data` does, and puts
   hop count and mode into the path's length byte, which is how firmware 1.18
   reads it. meshcore_py's `send_raw_data` takes no hash mode and sends the
