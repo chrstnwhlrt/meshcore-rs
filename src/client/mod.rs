@@ -550,7 +550,8 @@ impl MeshCore {
     ///
     /// [`Error::DeviceNotFound`] when no matching device is in range,
     /// [`Error::DeviceInUse`] when another program on this computer is
-    /// connected or connecting to it, [`Error::PairingFailed`] when the device
+    /// connected or connecting to it or kept its notifications from a link that
+    /// dropped, [`Error::PairingFailed`] when the device
     /// does not take the PIN or needs one that was not given, [`Error::Ble`]
     /// when connecting fails otherwise, [`Error::Timeout`] when it takes too
     /// long or the device does not answer, and [`Error::InvalidArgument`] for

@@ -19,9 +19,11 @@
 //! no program uses it (one left behind by a program that ended without
 //! disconnecting); while another program gets the device's frames over it, or
 //! is connecting to the device, connecting fails with [`Error::DeviceInUse`].
-//! When a program lets go of a device, BlueZ shows the link as connected for
-//! 2 s more but no longer serves it; connecting then waits for that link to go
-//! and connects anew.
+//! So it does when another program still running kept the notify session of
+//! a link that dropped, which BlueZ turns on again with the next link: each
+//! frame would come once for each session. When a program lets go of a device,
+//! BlueZ shows the link as connected for 2 s more but no longer serves it;
+//! connecting then waits for that link to go and connects anew.
 
 use std::fmt;
 use std::pin::pin;
@@ -86,6 +88,15 @@ const DROP_TIME: Duration = Duration::from_secs(10);
 /// after a write that failed for that the disconnect may be told. BlueZ does
 /// both at once, in either order.
 const LINK_END_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the notify session of the client's link before may take to end:
+/// that link's reader ends it as the link ends, and BlueZ is told in the
+/// background.
+const OWN_SESSION_END_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the D-Bus session to BlueZ is kept after the last clone of its
+/// transport is gone (see [`SharedSession`]).
+const SESSION_LINGER: Duration = Duration::from_secs(3);
 
 /// BLE settings.
 #[derive(Clone, PartialEq, Eq)]
@@ -390,6 +401,22 @@ fn in_use(device: &Device, how: &str) -> Error {
     ))
 }
 
+/// Whether another program kept a notify session from a link that dropped
+/// (BlueZ keeps it until the program stops it or leaves the bus, and turns it
+/// on again with each new link): `Notifying` stays on before this client asks
+/// for notifications on a link it made. The session of this client's link
+/// before, which ends as that link ends, is waited for.
+async fn notifications_kept(tx: &Characteristic) -> Result<bool> {
+    let start = Instant::now();
+    while tx.notifying().await? == Some(true) {
+        if start.elapsed() >= OWN_SESSION_END_WAIT {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(false)
+}
+
 /// Whether connecting failed because the link dropped meanwhile.
 fn link_dropped(err: &Error) -> bool {
     matches!(
@@ -558,13 +585,34 @@ async fn uart_characteristics(device: &Device) -> Result<(Characteristic, Charac
     )))
 }
 
+/// The D-Bus session to BlueZ of a transport and its clones, made on the first
+/// open and kept for reconnecting. When the last of them is gone, it is kept a
+/// moment longer: bluer tells BlueZ to stop a notify session in the background
+/// once its stream is dropped, which needs the session's connection to run.
+/// BlueZ would otherwise keep the notify session and turn it on again with
+/// every later link to the device, another client's too.
+#[derive(Default)]
+struct SharedSession(OnceCell<Session>);
+
+impl Drop for SharedSession {
+    fn drop(&mut self) {
+        let Some(session) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(SESSION_LINGER).await;
+                drop(session);
+            });
+        }
+    }
+}
+
 /// Connects over BLE. A clone has the same settings and finds its device
 /// anew.
 pub struct BleTransport {
     config: BleConfig,
-    /// The D-Bus session to BlueZ, made on the first open and kept for
-    /// reconnecting (and shared with clones).
-    session: Arc<OnceCell<Session>>,
+    session: Arc<SharedSession>,
     /// The address of the device found first, which the later links go to:
     /// looking for the name again may find another one.
     found: Mutex<Option<Address>>,
@@ -629,6 +677,18 @@ impl BleTransport {
         if existing && tx.notifying().await? == Some(true) {
             return Err(in_use(device, "connected"));
         }
+        // Each frame would come once for each session.
+        if !existing && notifications_kept(&tx).await? {
+            // The link is this client's own: not left up.
+            if let Err(err) = device.disconnect().await {
+                log::debug!(target: "meshcore", "BLE disconnect failed: {err}");
+            }
+            return Err(Error::DeviceInUse(format!(
+                "another program on this computer still gets the notifications of {} \
+                 from a link that dropped",
+                device.address()
+            )));
+        }
         if !device.is_paired().await? {
             // MeshCore takes frames only over a paired link. Without a PIN,
             // the first write would leave pairing to the desktop's agent,
@@ -641,7 +701,22 @@ impl BleTransport {
             };
             pair(session, device, pin).await?;
         }
-        let notifications = match tx.notify().await {
+        // To its end: given up halfway, as by a timeout around connecting,
+        // BlueZ would keep a session bluer knows nothing of and never stops,
+        // and turn it on again with every later link to the device. A stream
+        // nobody takes is dropped, which stops its session.
+        let notify = tokio::spawn({
+            let tx = tx.clone();
+            async move { tx.notify().await }
+        });
+        let started = match notify.await {
+            Ok(started) => started,
+            Err(err) => match err.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => return Err(Error::NotConnected),
+            },
+        };
+        let notifications = match started {
             Ok(notifications) => notifications,
             // Another program took the notifications for itself (AcquireNotify).
             Err(err)
@@ -689,7 +764,7 @@ impl Transport for BleTransport {
             let target = Target::of(config)?;
             let found = *self.found.lock().unwrap_or_else(PoisonError::into_inner);
             let target = found.map_or(target, Target::Address);
-            let session = self.session.get_or_try_init(Session::new).await?;
+            let session = self.session.0.get_or_try_init(Session::new).await?;
             let adapter = powered_adapter(session).await?;
             let device = find_device(&adapter, &target, config.scan_timeout).await?;
             *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(device.address());
@@ -774,7 +849,7 @@ async fn read_link(
         notifications.map(Input::Frame),
         device_events.map(Input::Device),
     );
-    let mut inputs = pin!(inputs);
+    let mut inputs = Box::pin(inputs);
     let mut failed = pin!(write_failed(writes.clone()));
     let mut connected = true;
     loop {
@@ -799,6 +874,9 @@ async fn read_link(
             None => break,
         }
     }
+    // Ends the notify session before the link is reported closed, which a
+    // reconnect of the client then waits for less (see notifications_kept).
+    drop(inputs);
     let ended = writes.wait_for(|writing| !matches!(writing, Writing::Frame));
     let _ = tokio::time::timeout(LINK_END_WAIT, ended).await;
     let reason = match &*writes.borrow() {

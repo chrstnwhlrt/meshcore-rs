@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use common::{
-    KEY, Random, ack_frame, binary_response, client, client_answering_app_start, client_on_device,
-    contact_frame, err, ok, poll_once, self_info_frame, sent_frame, status_fields,
+    Device, KEY, Random, ack_frame, binary_response, client, client_answering_app_start,
+    client_on_device, contact_frame, err, ok, poll_once, self_info_frame, sent_frame,
+    status_fields,
 };
 use meshcore::{
-    BinaryReqType, Contact, ContactType, Error, ErrorCode, Event, EventKind, FloodScope,
-    MAX_TEXT_LENGTH, NeighboursQuery, Options, PathLen, PublicKey, ReceivedMessage, RequestOptions,
-    RetryOptions, TraceRequest,
+    BinaryReqType, Contact, ContactType, Error, ErrorCode, Event, EventKind, FloodScope, LppType,
+    MAX_TEXT_LENGTH, MinDelta, NeighboursQuery, Options, PathLen, PublicKey, ReceivedMessage,
+    RequestOptions, RetryOptions, Subscription, TraceRequest,
 };
 
 fn key() -> PublicKey {
@@ -3338,6 +3339,191 @@ async fn a_subscription_takes_3_to_14_bytes_of_deltas() {
         assert!(matches!(refused, Err(Error::InvalidArgument(_))));
     }
     assert_eq!(device.commands_with(50).len(), 0);
+}
+
+/// The events with `tag` up to the frame 0x7f, which this sends after the
+/// frames pushed before.
+async fn events_with_tag(events: &mut Subscription, device: &Device, tag: u32) -> Vec<Event> {
+    device.push(vec![0x7f]).await;
+    let mut found = Vec::new();
+    loop {
+        match events.recv().await.unwrap() {
+            Event::Unknown { code: 0x7f, .. } => return found,
+            event if event.tag() == Some(tag) => found.push(event),
+            _ => {}
+        }
+    }
+}
+
+/// A sensor's push: its clock, a temperature of 20 °C, the cipher's padding.
+fn push_frame(push_tag: [u8; 4]) -> Vec<u8> {
+    let tag = u32::from_le_bytes(push_tag);
+    binary_response(tag, &[0x10, 0x20, 0x30, 0x40, 1, 103, 0, 200, 0, 0, 0])
+}
+
+#[tokio::test(start_paused = true)]
+async fn telemetry_subscribe_reads_every_push_until_unsubscribed() {
+    const PUSH_TAG: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
+    // the sensor grants 600 s and sends its first push right behind the answer
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        50 if cmd[33] == 8 => vec![
+            sent_frame(false, 0x808, 1000),
+            binary_response(0x808, &[0x58, 0x02, 0, 0, b'#', b'h', b'h', 0]),
+            push_frame(PUSH_TAG),
+        ],
+        50 => vec![
+            sent_frame(false, 0x809, 1000),
+            binary_response(0x809, &[0; 10]),
+        ],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let options = RequestOptions::default();
+    let deltas = [MinDelta::new(1, LppType::Temperature, 0.5)];
+    let subscription = mc
+        .telemetry_subscribe(&key(), PUSH_TAG, 600, &deltas, options)
+        .await
+        .unwrap();
+    assert_eq!(subscription.expiry_secs, 600);
+    assert_eq!(subscription.scope, "#hh");
+    // the deltas encoded as the sensor reads them
+    let request = device.commands_with(50)[0].clone();
+    assert_eq!(
+        request[33..],
+        [8, 0xaa, 0xbb, 0xcc, 0xdd, 0x58, 0x02, 0, 4, 1, 103, 0, 5]
+    );
+
+    // the push right behind the answer is read, and so is the next, each
+    // after its raw event
+    device.push(push_frame(PUSH_TAG)).await;
+    let tag = u32::from_le_bytes(PUSH_TAG);
+    let pushed = events_with_tag(&mut events, &device, tag).await;
+    let kinds: Vec<EventKind> = pushed.iter().map(Event::kind).collect();
+    let raw_then_typed = [EventKind::BinaryResponse, EventKind::PushedTelemetry];
+    assert_eq!(kinds, [raw_then_typed, raw_then_typed].concat());
+    let Event::PushedTelemetry(push) = &pushed[1] else {
+        panic!()
+    };
+    assert_eq!(push.tag, tag);
+    assert_eq!(push.pubkey_prefix, key().prefix());
+    assert_eq!(pushed[1].pubkey_prefix(), Some(key().prefix()));
+    assert_eq!(push.timestamp, 0x4030_2010);
+    assert_eq!(push.telemetry.temperature(), Some(20.0));
+
+    mc.req_unsubscribe_sync(&key(), options).await.unwrap();
+    device.push(push_frame(PUSH_TAG)).await;
+    let pushed = events_with_tag(&mut events, &device, tag).await;
+    assert_eq!(pushed.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pushes_are_read_only_for_a_telemetry_subscription_the_sensor_granted() {
+    // the sensor grants a subscription with the push tag 1 2 3 4, no other
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        50 => {
+            let expiry = if cmd[34..38] == [1, 2, 3, 4] { 60 } else { 0 };
+            vec![
+                sent_frame(false, 0x800, 1000),
+                binary_response(0x800, &[expiry, 0, 0, 0]),
+            ]
+        }
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let options = RequestOptions::default();
+    let deltas = [1, 103, 10];
+    let mut kinds = async |push_tag: [u8; 4]| {
+        device.push(push_frame(push_tag)).await;
+        let tag = u32::from_le_bytes(push_tag);
+        let pushed = events_with_tag(&mut events, &device, tag).await;
+        pushed.iter().map(Event::kind).collect::<Vec<_>>()
+    };
+
+    // req_subscribe_sync leaves them raw, as meshcore_py's
+    mc.req_subscribe_sync(&key(), [1, 2, 3, 4], 60, &deltas, options)
+        .await
+        .unwrap();
+    assert_eq!(kinds([1, 2, 3, 4]).await, [EventKind::BinaryResponse]);
+    // and so does a subscription the sensor refused
+    let refused = mc
+        .telemetry_subscribe(&key(), [5, 6, 7, 8], 60, &deltas, options)
+        .await
+        .unwrap();
+    assert_eq!(refused.expiry_secs, 0);
+    assert_eq!(kinds([5, 6, 7, 8]).await, [EventKind::BinaryResponse]);
+    // a granted one reads them
+    mc.telemetry_subscribe(&key(), [1, 2, 3, 4], 60, &deltas, options)
+        .await
+        .unwrap();
+    assert_eq!(
+        kinds([1, 2, 3, 4]).await,
+        [EventKind::BinaryResponse, EventKind::PushedTelemetry]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subscription_granted_after_its_call_gave_up_reads_no_pushes() {
+    // as in meshcore_py, whose call registers the push tag with its answer
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        50 => vec![sent_frame(false, 0x800, 1000)],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let options = RequestOptions::default();
+    let deltas = [1, 103, 10];
+    let late = mc
+        .telemetry_subscribe(&key(), [1, 2, 3, 4], 60, &deltas, options)
+        .await;
+    assert!(matches!(late, Err(Error::Timeout)));
+    device.push(binary_response(0x800, &[60, 0, 0, 0])).await;
+    device.push(push_frame([1, 2, 3, 4])).await;
+    let tag = u32::from_le_bytes([1, 2, 3, 4]);
+    assert_eq!(events_with_tag(&mut events, &device, tag).await.len(), 1);
+
+    // nor one given up halfway, by a timeout around it
+    let sensor = key();
+    let call = mc.telemetry_subscribe(&sensor, [5, 6, 7, 8], 60, &deltas, options);
+    let given_up = tokio::time::timeout(Duration::from_millis(500), call).await;
+    assert!(given_up.is_err());
+    device.push(binary_response(0x800, &[60, 0, 0, 0])).await;
+    device.push(push_frame([5, 6, 7, 8])).await;
+    let tag = u32::from_le_bytes([5, 6, 7, 8]);
+    assert_eq!(events_with_tag(&mut events, &device, tag).await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsubscribing_stops_reading_the_pushes_also_without_an_answer() {
+    // two sensors grant a subscription; the unsubscribe gets no answer
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        50 if cmd[33] == 8 => vec![
+            sent_frame(false, 0x800, 1000),
+            binary_response(0x800, &[60, 0, 0, 0]),
+        ],
+        50 => vec![sent_frame(false, 0x900, 1000)],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let options = RequestOptions::default();
+    let other = PublicKey::new([0x22; 32]);
+    let deltas = [1, 103, 10];
+    for (sensor, push_tag) in [(key(), [1, 2, 3, 4]), (other, [5, 6, 7, 8])] {
+        mc.telemetry_subscribe(&sensor, push_tag, 60, &deltas, options)
+            .await
+            .unwrap();
+    }
+    let unsubscribed = mc.req_unsubscribe_sync(&key(), options).await;
+    assert!(matches!(unsubscribed, Err(Error::Timeout)));
+    // the other sensor's pushes are still read
+    for (push_tag, events_per_push) in [([1, 2, 3, 4], 1), ([5, 6, 7, 8], 2)] {
+        device.push(push_frame(push_tag)).await;
+        let tag = u32::from_le_bytes(push_tag);
+        let pushed = events_with_tag(&mut events, &device, tag).await;
+        assert_eq!(pushed.len(), events_per_push);
+    }
 }
 
 #[tokio::test(start_paused = true)]

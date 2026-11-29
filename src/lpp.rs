@@ -2,11 +2,14 @@
 //!
 //! Readings are decoded with the type table of pycayennelpp, which meshcore_py
 //! uses; voltage and current are read signed, as meshcore_py reads them.
-//! Min/max/average series ([`parse_mma`]) follow the firmware's own table.
-//! Decoding ends at channel 0, where the zero bytes that pad encrypted
-//! answers begin. It also ends at the first reading of an unknown type or one
-//! cut short, which is kept with the bytes after it as `undecoded`.
+//! Min/max/average series ([`parse_mma`]) follow the firmware's own table, and
+//! so do the min deltas of a subscription ([`MinDelta`]), which the sensor
+//! reads with it. Decoding ends at channel 0, where the zero bytes that pad
+//! encrypted answers begin. It also ends at the first reading of an unknown
+//! type or one cut short, which is kept with the bytes after it as
+//! `undecoded`.
 
+use crate::error::{Error, Result};
 use crate::types::remote::MmaEntry;
 
 /// The LPP data types meshcore_py knows.
@@ -455,10 +458,12 @@ impl Telemetry {
     }
 }
 
-/// Size, multiplier and signedness the firmware's `LPPData` helper (which the
-/// sensor uses for min/max/average series) gives a type code. Voltage and
-/// current are unsigned there, so they are not read signed as in telemetry.
-fn mma_layout(code: u8) -> (usize, f64, bool) {
+/// Size, multiplier and signedness the firmware's `LPPData` helper gives a type
+/// code: the sensor writes min/max/average series and reads the min deltas of
+/// a subscription with it. Voltage and current are unsigned there, so they are
+/// not read signed as in telemetry, and humidity has 2 bytes of 0.1 %. A type
+/// it does not know has 1 byte.
+fn sensor_layout(code: u8) -> (usize, f64, bool) {
     let size = match code {
         136 => 9,
         240 => 8,
@@ -476,6 +481,138 @@ fn mma_layout(code: u8) -> (usize, f64, bool) {
     };
     let signed = matches!(code, 121 | 103 | 134 | 2 | 3 | 136 | 113);
     (size, multiplier, signed)
+}
+
+/// The least change of one reading that makes a subscribed sensor push (see
+/// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinDelta {
+    /// The reading's channel (1 is the sensor itself).
+    pub channel: u8,
+    /// The reading's type: one of a single value, as the sensor compares one
+    /// number per reading (not colour, accelerometer, gyrometer or GPS).
+    pub lpp_type: LppType,
+    /// The least change, in the type's unit (°C, V, ...).
+    pub value: f64,
+}
+
+impl MinDelta {
+    /// The least change `value` of the reading of type `lpp_type` on
+    /// `channel`.
+    #[must_use]
+    pub const fn new(channel: u8, lpp_type: LppType, value: f64) -> Self {
+        Self {
+            channel,
+            lpp_type,
+            value,
+        }
+    }
+
+    /// Appends channel, type and the value as the sensor reads them, in the
+    /// firmware's layout, rounded to the type's step.
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let name = self.lpp_type.name();
+        if self.lpp_type.layout().sizes.len() > 1 {
+            return Err(Error::invalid(format!(
+                "a min delta has one value, a {name} reading has three"
+            )));
+        }
+        let code = self.lpp_type.code();
+        let (size, multiplier, signed) = sensor_layout(code);
+        // 1, 2 or 4 bytes for a type of one value
+        let bits = 8 * i32::try_from(size).unwrap_or(4);
+        let (min, max) = if signed {
+            (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1) - 1.0)
+        } else {
+            (0.0, 2f64.powi(bits) - 1.0)
+        };
+        let steps = (self.value * multiplier).round();
+        // not a number fails the range too
+        if !(min..=max).contains(&steps) {
+            return Err(Error::invalid(format!(
+                "a {name} min delta must be from {} to {}, not {}",
+                min / multiplier,
+                max / multiplier,
+                self.value
+            )));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let raw = (steps as i64).to_be_bytes();
+        out.push(self.channel);
+        out.push(code);
+        out.extend_from_slice(&raw[8 - size..]);
+        Ok(())
+    }
+}
+
+/// The changes that make a subscribed sensor push, as
+/// [`MeshCore::req_subscribe_sync`](crate::MeshCore::req_subscribe_sync) and
+/// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe) take
+/// them: LPP encoded, or readings for the library to encode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MinDeltas<'a> {
+    /// Encoded as the sensor reads them: per reading its channel, its type and
+    /// the least change in the firmware's layout.
+    Encoded(&'a [u8]),
+    /// Readings to encode.
+    Readings(&'a [MinDelta]),
+}
+
+impl MinDeltas<'_> {
+    /// The encoded min deltas.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a reading of a type with three values, or
+    /// a value outside the type's range or no number.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Encoded(bytes) => Ok(bytes.to_vec()),
+            Self::Readings(readings) => {
+                let mut out = Vec::new();
+                for reading in *readings {
+                    reading.encode_into(&mut out)?;
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+impl<'a> From<&'a [u8]> for MinDeltas<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::Encoded(bytes)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for MinDeltas<'a> {
+    fn from(bytes: &'a [u8; N]) -> Self {
+        Self::Encoded(bytes)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for MinDeltas<'a> {
+    fn from(bytes: &'a Vec<u8>) -> Self {
+        Self::Encoded(bytes)
+    }
+}
+
+impl<'a> From<&'a [MinDelta]> for MinDeltas<'a> {
+    fn from(readings: &'a [MinDelta]) -> Self {
+        Self::Readings(readings)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [MinDelta; N]> for MinDeltas<'a> {
+    fn from(readings: &'a [MinDelta; N]) -> Self {
+        Self::Readings(readings)
+    }
+}
+
+impl<'a> From<&'a Vec<MinDelta>> for MinDeltas<'a> {
+    fn from(readings: &'a Vec<MinDelta>) -> Self {
+        Self::Readings(readings)
+    }
 }
 
 /// Decodes the series of a min/max/average answer: per series the channel, the
@@ -497,7 +634,7 @@ pub fn parse_mma(buf: &[u8]) -> (Vec<MmaEntry>, Vec<u8>) {
             log::error!(target: "meshcore", "Unknown LPP type: {code}");
             return (entries, buf[i..].to_vec());
         };
-        let (size, multiplier, signed) = mma_layout(code);
+        let (size, multiplier, signed) = sensor_layout(code);
         if buf.len() - i < 2 + 3 * size {
             log::error!(
                 target: "meshcore",
@@ -598,6 +735,62 @@ mod tests {
             assert_eq!(LppType::from_code(lpp_type.code()), Some(lpp_type));
         }
         assert_eq!(LppType::Gps.size(), 9);
+    }
+
+    #[test]
+    fn min_deltas_take_the_sensor_layout() {
+        let encode = |deltas: &[MinDelta]| MinDeltas::from(deltas).encode().unwrap();
+        // temperature 0.5 °C (2 bytes of 0.1, signed), voltage 0.1 V (2 bytes of
+        // 0.01), humidity 1 % in the sensor's 2 bytes of 0.1 % (in telemetry, and
+        // in pycayennelpp, 1 byte of 0.5 %)
+        let deltas = [
+            MinDelta::new(1, LppType::Temperature, 0.5),
+            MinDelta::new(1, LppType::Voltage, 0.1),
+            MinDelta::new(2, LppType::Humidity, 1.0),
+        ];
+        assert_eq!(
+            encode(&deltas),
+            [1, 103, 0, 5, 1, 116, 0, 10, 2, 104, 0, 10]
+        );
+        // rounded to the step: 0.29 V is 29 steps, where the float
+        // multiplication gives 28.999...
+        let voltage = [MinDelta::new(1, LppType::Voltage, 0.29)];
+        assert_eq!(encode(&voltage), [1, 116, 0, 29]);
+        // a negative change of a signed type, in two's complement (the sensor
+        // then pushes at every reading)
+        let temperature = [MinDelta::new(1, LppType::Temperature, -1.0)];
+        assert_eq!(encode(&temperature), [1, 103, 0xff, 0xf6]);
+        // 4 bytes, and 1 byte for a type the firmware's table does not have
+        let frequency = [MinDelta::new(3, LppType::Frequency, 70_000.0)];
+        assert_eq!(encode(&frequency), [3, 118, 0, 1, 0x11, 0x70]);
+        assert_eq!(encode(&[MinDelta::new(1, LppType::Load, 2.0)]), [1, 122, 2]);
+        // the encoded form goes through as it is
+        assert_eq!(
+            MinDeltas::from(&[1u8, 103, 10]).encode().unwrap(),
+            [1, 103, 10]
+        );
+    }
+
+    #[test]
+    fn min_deltas_the_sensor_cannot_read_are_refused() {
+        let refused = |delta: MinDelta| {
+            matches!(
+                MinDeltas::from(&[delta]).encode(),
+                Err(Error::InvalidArgument(_))
+            )
+        };
+        // three values
+        assert!(refused(MinDelta::new(1, LppType::Gps, 1.0)));
+        assert!(refused(MinDelta::new(1, LppType::Colour, 1.0)));
+        // outside the range, also below 0 for an unsigned type, and not a number
+        assert!(refused(MinDelta::new(1, LppType::Temperature, 3276.8)));
+        assert!(refused(MinDelta::new(1, LppType::Temperature, -3276.9)));
+        assert!(!refused(MinDelta::new(1, LppType::Temperature, -3276.8)));
+        assert!(refused(MinDelta::new(1, LppType::Voltage, -0.01)));
+        assert!(refused(MinDelta::new(1, LppType::Voltage, 655.36)));
+        assert!(!refused(MinDelta::new(1, LppType::Voltage, 655.35)));
+        assert!(refused(MinDelta::new(1, LppType::Voltage, f64::NAN)));
+        assert!(refused(MinDelta::new(1, LppType::Humidity, f64::INFINITY)));
     }
 
     #[test]

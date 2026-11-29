@@ -11,7 +11,7 @@ use crate::types::{
     ChannelInfo, ChannelMessage, Contact, ContactList, ContactMessage, ControlData, CoreStats,
     CustomVars, DefaultFloodScope, DeviceInfo, DiscoverResponse, FreqRange, LoginFailed,
     LoginSuccess, MmaResponse, NeighboursResponse, PacketStats, PathDiscovery, PrivateKey,
-    PublicKey, RadioStats, RawData, RxLogData, SelfInfo, SentInfo, StatusResponse,
+    PublicKey, PushedTelemetry, RadioStats, RawData, RxLogData, SelfInfo, SentInfo, StatusResponse,
     TelemetryResponse, TraceData, TuningParams,
 };
 use crate::util::until;
@@ -127,6 +127,11 @@ pub enum Event {
     TraceData(Box<TraceData>),
     /// Telemetry (`telemetry_response`).
     TelemetryResponse(Box<TelemetryResponse>),
+    /// A sensor's telemetry push, for a subscription made with
+    /// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe)
+    /// (`pushed_telemetry`). The push also comes as
+    /// [`BinaryResponse`](Self::BinaryResponse), before this.
+    PushedTelemetry(Box<PushedTelemetry>),
     /// A raw answer to a binary or anonymous request, and from firmware 1.18
     /// on any other answer the device cannot match, as a sensor's telemetry
     /// push (`binary_response`).
@@ -220,6 +225,7 @@ pub enum EventKind {
     RxLog,
     TraceData,
     TelemetryResponse,
+    PushedTelemetry,
     BinaryResponse,
     MmaResponse,
     AclResponse,
@@ -283,6 +289,7 @@ impl EventKind {
             Self::RxLog => "rx_log_data",
             Self::TraceData => "trace_data",
             Self::TelemetryResponse => "telemetry_response",
+            Self::PushedTelemetry => "pushed_telemetry",
             Self::BinaryResponse => "binary_response",
             Self::MmaResponse => "mma_response",
             Self::AclResponse => "acl_response",
@@ -352,6 +359,7 @@ impl Event {
             Self::RxLog(_) => EventKind::RxLog,
             Self::TraceData(_) => EventKind::TraceData,
             Self::TelemetryResponse(_) => EventKind::TelemetryResponse,
+            Self::PushedTelemetry(_) => EventKind::PushedTelemetry,
             Self::BinaryResponse(_) => EventKind::BinaryResponse,
             Self::MmaResponse(_) => EventKind::MmaResponse,
             Self::AclResponse(_) => EventKind::AclResponse,
@@ -390,6 +398,7 @@ impl Event {
             Self::BinaryResponse(r) => Some(r.tag),
             Self::StatusResponse(r) => r.tag,
             Self::TelemetryResponse(r) => r.tag,
+            Self::PushedTelemetry(p) => Some(p.tag),
             Self::MmaResponse(r) => Some(r.tag),
             Self::AclResponse(r) => Some(r.tag),
             Self::NeighboursResponse(r) => r.tag,
@@ -409,6 +418,7 @@ impl Event {
             Self::ContactMessage(m) => Some(m.pubkey_prefix),
             Self::StatusResponse(r) => Some(r.pubkey_prefix),
             Self::TelemetryResponse(r) => Some(r.pubkey_prefix),
+            Self::PushedTelemetry(p) => Some(p.pubkey_prefix),
             Self::MmaResponse(r) => Some(r.pubkey_prefix),
             Self::AclResponse(r) => Some(r.pubkey_prefix),
             Self::NeighboursResponse(r) => Some(r.pubkey_prefix),

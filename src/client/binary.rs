@@ -4,13 +4,15 @@
 //! reply. The reader binds the tag to the request as soon as `MSG_SENT`
 //! arrives, so the answer is parsed by its type ([`Event::StatusResponse`],
 //! [`Event::TelemetryResponse`], ...) besides the raw [`Event::BinaryResponse`].
+//! A sensor's pushes carry the push tag of their subscription instead (see
+//! [`MeshCore::telemetry_subscribe`]).
 
 use std::time::Duration;
 
 use super::{MeshCore, reply, wait_reply, wait_response};
 use crate::error::{Error, Result};
 use crate::event::{Event, Subscription};
-use crate::lpp::Telemetry;
+use crate::lpp::{MinDeltas, Telemetry};
 use crate::protocol::bytes::lossy_ignore;
 use crate::protocol::codes::{AnonReqType, BinaryReqType, CommandType};
 use crate::protocol::path::{PathLen, encode_reply_path};
@@ -92,6 +94,20 @@ impl Drop for FloodAgain {
     }
 }
 
+/// Leaves a subscription's push tag unbound when the sensor's grant comes
+/// after the call gave up waiting, or was dropped, as in meshcore_py (which
+/// registers it only when its call has the answer).
+struct UnbindPushTag<'a> {
+    client: &'a MeshCore,
+    push_tag: [u8; 4],
+}
+
+impl Drop for UnbindPushTag<'_> {
+    fn drop(&mut self) {
+        self.client.state().unbind_push_tag(self.push_tag);
+    }
+}
+
 impl MeshCore {
     /// Sends a binary request (`CMD_SEND_BINARY_REQ`). The answer arrives as
     /// [`Event::BinaryResponse`] and, for status, telemetry, MMA, ACL and
@@ -105,7 +121,7 @@ impl MeshCore {
         options: RequestOptions,
     ) -> Result<SentInfo> {
         let (sent, _) = self
-            .send_binary_raw(dst, request_type, data, options)
+            .send_binary_raw(dst, request_type, data, options, None)
             .await?;
         Ok(sent)
     }
@@ -116,6 +132,7 @@ impl MeshCore {
         request_type: BinaryReqType,
         data: &[u8],
         options: RequestOptions,
+        push_tag: Option<[u8; 4]>,
     ) -> Result<(SentInfo, Subscription)> {
         // A neighbours answer lists key prefixes of the length the request
         // asks for, which the repeater reads from the sixth byte of the data.
@@ -136,6 +153,7 @@ impl MeshCore {
                 min_timeout: options.min_timeout,
                 timeout_factor: 1,
                 neighbours_prefix_len,
+                push_tag,
             },
         )
         .await
@@ -165,9 +183,28 @@ impl MeshCore {
         options: RequestOptions,
         extract: impl Fn(&Event, u32) -> Option<T>,
     ) -> Result<T> {
+        self.binary_request_binding(dst, request_type, data, options, None, extract)
+            .await
+    }
+
+    /// The same, for a subscription whose push tag is bound when the sensor's
+    /// answer that grants it is read, while this waits for it.
+    async fn binary_request_binding<T>(
+        &self,
+        dst: &PublicKey,
+        request_type: BinaryReqType,
+        data: &[u8],
+        options: RequestOptions,
+        push_tag: Option<[u8; 4]>,
+        extract: impl Fn(&Event, u32) -> Option<T>,
+    ) -> Result<T> {
         let _mesh = self.inner.mesh_lock.lock().await;
+        let _unbind = push_tag.map(|push_tag| UnbindPushTag {
+            client: self,
+            push_tag,
+        });
         let (sent, events) = self
-            .send_binary_raw(dst, request_type, data, options)
+            .send_binary_raw(dst, request_type, data, options, push_tag)
             .await?;
         let tag = sent.expected_ack;
         wait_response(events, options.wait(sent.suggested_timeout), |event| {
@@ -400,20 +437,60 @@ impl MeshCore {
         })
     }
 
-    /// Subscribes to a sensor's telemetry pushes (needs a login). Pushes
-    /// arrive as [`Event::BinaryResponse`] with `push_tag` as tag: a 4-byte
-    /// timestamp, then LPP readings. The sensor and the companion need
-    /// firmware 1.18 or later: an older companion drops the pushes.
-    /// `min_deltas` (3 to 14 bytes) are LPP encoded: channel, type and the
-    /// least change that triggers a push.
-    pub async fn req_subscribe_sync(
+    /// Subscribes to a sensor's telemetry pushes (needs a login with read
+    /// access). The pushes arrive as [`Event::BinaryResponse`] with the tag
+    /// `u32::from_le_bytes(push_tag)`: the sensor's clock (4 bytes), then LPP
+    /// readings; [`telemetry_subscribe`](Self::telemetry_subscribe) reads them
+    /// too. The sensor and the companion need firmware 1.18 or later: an older
+    /// companion drops the pushes. `min_deltas` are the least changes that make
+    /// the sensor push, 3 to 14 bytes: readings ([`MinDelta`](crate::MinDelta))
+    /// the library encodes, or bytes LPP encoded as the sensor reads them (per
+    /// reading its channel, its type and the least change).
+    pub async fn req_subscribe_sync<'a>(
         &self,
         dst: &PublicKey,
         push_tag: [u8; 4],
         duration_secs: u16,
-        min_deltas: &[u8],
+        min_deltas: impl Into<MinDeltas<'a>>,
         options: RequestOptions,
     ) -> Result<SensorSubscription> {
+        let min_deltas = min_deltas.into();
+        self.sensor_subscribe(dst, push_tag, duration_secs, min_deltas, options, false)
+            .await
+    }
+
+    /// Subscribes to a sensor's telemetry pushes as
+    /// [`req_subscribe_sync`](Self::req_subscribe_sync) does, and reads them:
+    /// each push comes as [`Event::PushedTelemetry`] too, after the raw
+    /// [`Event::BinaryResponse`], until the subscription expires or
+    /// [`req_unsubscribe_sync`](Self::req_unsubscribe_sync) ends it. The push
+    /// tag is bound when the sensor's answer grants the subscription (an
+    /// expiry over 0), before any later frame is read, so a push right behind
+    /// the answer is read too. An answer that comes after this call gave up
+    /// waiting binds nothing, as in meshcore_py.
+    pub async fn telemetry_subscribe<'a>(
+        &self,
+        dst: &PublicKey,
+        push_tag: [u8; 4],
+        duration_secs: u16,
+        min_deltas: impl Into<MinDeltas<'a>>,
+        options: RequestOptions,
+    ) -> Result<SensorSubscription> {
+        let min_deltas = min_deltas.into();
+        self.sensor_subscribe(dst, push_tag, duration_secs, min_deltas, options, true)
+            .await
+    }
+
+    async fn sensor_subscribe(
+        &self,
+        dst: &PublicKey,
+        push_tag: [u8; 4],
+        duration_secs: u16,
+        min_deltas: MinDeltas<'_>,
+        options: RequestOptions,
+        bind: bool,
+    ) -> Result<SensorSubscription> {
+        let min_deltas = min_deltas.encode()?;
         if !(3..=14).contains(&min_deltas.len()) {
             return Err(Error::invalid("min_deltas must be 3 to 14 bytes"));
         }
@@ -421,14 +498,27 @@ impl MeshCore {
         data.extend_from_slice(&duration_secs.to_le_bytes());
         data.push(0);
         data.push(min_deltas.len() as u8);
-        data.extend_from_slice(min_deltas);
+        data.extend_from_slice(&min_deltas);
         let answer = self
-            .binary_answer(dst, BinaryReqType::Subscribe, &data, options)
+            .binary_request_binding(
+                dst,
+                BinaryReqType::TelemSubscribe,
+                &data,
+                options,
+                bind.then_some(push_tag),
+                |event, tag| match event {
+                    Event::BinaryResponse(r) if r.tag == tag => Some(r.data.clone()),
+                    _ => None,
+                },
+            )
             .await?;
         if answer.len() < 2 {
             // meshcore_py reads zeros for the missing bytes, without a line
             let err = Error::protocol("invalid_frame_length");
-            log::error!(target: "meshcore", "Error parsing binary SUBSCRIBE response: {err}");
+            log::error!(
+                target: "meshcore",
+                "Error parsing binary TELEM_SUBSCRIBE response: {err}"
+            );
             return Err(err);
         }
         Ok(SensorSubscription {
@@ -439,15 +529,19 @@ impl MeshCore {
         })
     }
 
-    /// Ends a subscription to a sensor's telemetry pushes.
+    /// Ends a subscription to a sensor's telemetry pushes. Once this returns,
+    /// answered or not, the sensor's pushes come as [`Event::BinaryResponse`]
+    /// only, as in meshcore_py.
     pub async fn req_unsubscribe_sync(
         &self,
         dst: &PublicKey,
         options: RequestOptions,
     ) -> Result<()> {
-        self.binary_answer(dst, BinaryReqType::Unsubscribe, &[], options)
-            .await
-            .map(drop)
+        let answer = self
+            .binary_answer(dst, BinaryReqType::TelemUnsubscribe, &[], options)
+            .await;
+        self.state().forget_push_tags(dst.prefix());
+        answer.map(drop)
     }
 
     /// Sends an anonymous request (`CMD_SEND_ANON_REQ`), which needs no login
@@ -562,6 +656,7 @@ impl MeshCore {
                     min_timeout: options.min_timeout,
                     timeout_factor: emitted_hops + 1,
                     neighbours_prefix_len: 0,
+                    push_tag: None,
                 },
             )
             .await;

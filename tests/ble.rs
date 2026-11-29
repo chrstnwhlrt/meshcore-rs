@@ -428,6 +428,73 @@ fn a_link_of_another_program_is_left_alone() {
     });
 }
 
+/// How often the companion's frame `frame` reaches the client.
+async fn copies(bluez: &Bluez, mc: &MeshCore, frame: &[u8]) -> usize {
+    let mut events = mc.subscribe();
+    bluez.send(frame);
+    bluez.send(&[0x7f]);
+    let mut copies = 0;
+    loop {
+        match next(&mut events).await {
+            Event::Unknown { code: 0x7f, .. } => return copies,
+            Event::MessagesWaiting => copies += 1,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_notify_session_another_program_kept_is_refused() {
+    // BlueZ keeps the session of a link that dropped until its program stops
+    // it or leaves the bus, and turns it on again with the next link: each
+    // frame would come once for each session
+    run(
+        a_notify_session_another_program_kept_is_refused,
+        async |bluez| {
+            bluez.notify_session_left_behind(":1.999");
+            let started = tokio::time::Instant::now();
+            let reason = in_use(paired().connect().await);
+            assert!(reason.contains("still gets the notifications"), "{reason}");
+            // after waiting for a session of its own link before to end
+            assert!(started.elapsed() >= millis(1000));
+            // the link it made is taken down
+            assert!(!bluez.connected());
+            assert_eq!(bluez.written(), Vec::<Vec<u8>>::new());
+        },
+    );
+}
+
+#[test]
+fn frames_come_once_over_a_link_that_came_back() {
+    // the client ends the notify session of a link as the link ends (meshcore_py
+    // before 2.3.20 left it behind, through bleak's bus connection of each
+    // client, so that each frame came once more for each link that dropped)
+    run(frames_come_once_over_a_link_that_came_back, async |bluez| {
+        let options = Options {
+            auto_reconnect: true,
+            ..Options::default()
+        };
+        let mc = MeshCore::new(BleTransport::new(BleConfig::new(ADDRESS)), options);
+        mc.connect().await.unwrap();
+        for _ in 0..3 {
+            let mut events = mc.subscribe();
+            bluez.drop_link();
+            while !matches!(
+                next(&mut events).await,
+                Event::Connected {
+                    reconnected: true,
+                    ..
+                }
+            ) {}
+            assert_eq!(copies(&bluez, &mc, MESSAGES_WAITING).await, 1);
+        }
+        // and over a link it makes again itself
+        mc.disconnect().await.unwrap();
+        mc.connect().await.unwrap();
+        assert_eq!(copies(&bluez, &mc, MESSAGES_WAITING).await, 1);
+    });
+}
+
 #[test]
 fn a_link_nobody_uses_is_taken_over() {
     run(a_link_nobody_uses_is_taken_over, async |bluez| {

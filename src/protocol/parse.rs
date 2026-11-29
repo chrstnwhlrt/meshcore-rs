@@ -9,8 +9,9 @@ use crate::types::{
     Ack, AclEntry, AdvertPath, AutoAddConfig, BatteryStatus, ChannelData, ChannelInfo,
     ChannelMessage, Contact, ContactMessage, ContactType, ControlData, CoreStats,
     DefaultFloodScope, DeviceInfo, DiscoverResponse, FreqRange, LoginFailed, LoginSuccess,
-    MmaResponse, Neighbour, NeighboursResponse, PacketStats, PathDiscovery, PublicKey, RadioStats,
-    RawData, SelfInfo, SentInfo, StatusResponse, TextType, TraceData, TraceHop, TuningParams,
+    MmaResponse, Neighbour, NeighboursResponse, PacketStats, PathDiscovery, PublicKey,
+    PushedTelemetry, RadioStats, RawData, SelfInfo, SentInfo, StatusResponse, TextType, TraceData,
+    TraceHop, TuningParams,
 };
 
 fn snr(raw: i8) -> f32 {
@@ -548,6 +549,22 @@ pub(crate) fn telemetry_push(data: &[u8]) -> Result<([u8; 6], Telemetry)> {
     r.skip(1)?;
     let prefix = r.array()?;
     Ok((prefix, Telemetry::parse(r.rest())))
+}
+
+/// A sensor's telemetry push after its tag: the sensor's clock, LPP readings.
+pub(crate) fn pushed_telemetry(
+    data: &[u8],
+    pubkey_prefix: [u8; 6],
+    tag: u32,
+) -> Result<PushedTelemetry> {
+    let mut r = ByteReader::new(data);
+    let timestamp = r.u32()?;
+    Ok(PushedTelemetry {
+        pubkey_prefix,
+        tag,
+        timestamp,
+        telemetry: Telemetry::parse(r.rest()),
+    })
 }
 
 /// An ACL answer: 7-byte entries (key prefix, permissions); all-zero keys

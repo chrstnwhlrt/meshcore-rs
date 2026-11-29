@@ -104,6 +104,16 @@ pub fn answer(frame: &[u8]) -> Reaction {
     Reaction::new(vec![reply], Then::Confirm)
 }
 
+/// A program's notify session (`struct notify_client`). It outlives the link:
+/// `BlueZ` registers it with the companion again at the next connect, until
+/// the program stops it or leaves the bus.
+struct NotifySession {
+    program: String,
+    /// Registered with the companion (a `notify_id`): only while there is a
+    /// link.
+    registered: bool,
+}
+
 struct State {
     objects: BTreeMap<String, Interfaces>,
     script: Script,
@@ -113,8 +123,8 @@ struct State {
     /// The link is shown as connected, but not served any more.
     leaving: bool,
     disconnects: Vec<Call>,
-    /// The programs that get the notifications.
-    notified: Vec<String>,
+    /// The notify sessions of the programs.
+    notified: Vec<NotifySession>,
     /// The write under way, and all frames so far.
     writing: Option<Call>,
     written: Vec<Vec<u8>>,
@@ -396,6 +406,21 @@ impl Bluez {
         self.notify(&mut state, frame);
     }
 
+    /// A program that is still on the bus left its notify session behind when
+    /// its link dropped, without stopping it (as meshcore_py did before 2.3.20,
+    /// through bleak's own bus connection of each client).
+    pub fn notify_session_left_behind(&self, program: &str) {
+        let mut state = self.state();
+        assert!(!state.is(DEVICE, "Connected"));
+        state.notified.push(NotifySession {
+            program: program.into(),
+            registered: false,
+        });
+        // as the session's link left it
+        let notifying = Value::Bool(true);
+        state.set(&self.0.bus, TX, CHARACTERISTIC_1, "Notifying", notifying);
+    }
+
     /// The frames written to the companion so far.
     pub fn written(&self) -> Vec<Vec<u8>> {
         self.state().written.clone()
@@ -444,8 +469,11 @@ impl Bluez {
         self.0.bus.signal("/", OBJECTS, "InterfacesAdded", &body);
     }
 
+    /// As `notify_cb`, which runs for each registered session and writes the
+    /// value each time, which `BlueZ` signals each time.
     fn notify(&self, state: &mut State, frame: &[u8]) {
-        if !state.notified.is_empty() {
+        let registered = state.notified.iter().filter(|s| s.registered).count();
+        for _ in 0..registered {
             let value = Value::Bytes(frame.into());
             state.set(&self.0.bus, TX, CHARACTERISTIC_1, "Value", value);
         }
@@ -464,14 +492,24 @@ impl Bluez {
         } else {
             state.objects.retain(|path, _| !path.starts_with(UART));
         }
+        // As `btd_gatt_client_connected`: the sessions are registered again.
+        for session in &mut state.notified {
+            session.registered = true;
+        }
+        if !state.notified.is_empty() && !state.is(TX, "Notifying") {
+            state.set(bus, TX, CHARACTERISTIC_1, "Notifying", Value::Bool(true));
+        }
         state.set(bus, DEVICE, DEVICE_1, "ServicesResolved", Value::Bool(true));
     }
 
-    /// As `device_remove_connection`.
+    /// As `device_remove_connection`. As `btd_gatt_client_disconnected`, the
+    /// notify sessions stay, unregistered, and `Notifying` keeps its value.
     fn link_gone(&self, state: &mut State) {
         let bus = &self.0.bus;
         state.leaving = false;
-        state.notified.clear();
+        for session in &mut state.notified {
+            session.registered = false;
+        }
         if state.is(DEVICE, "Connected") {
             state.set(bus, DEVICE, DEVICE_1, "Connected", Value::Bool(false));
             state.set(
@@ -481,9 +519,6 @@ impl Bluez {
                 "ServicesResolved",
                 Value::Bool(false),
             );
-        }
-        if state.is(TX, "Notifying") {
-            state.set(bus, TX, CHARACTERISTIC_1, "Notifying", Value::Bool(false));
         }
         for call in state.disconnects.drain(..) {
             call.reply(Body::default());
@@ -615,22 +650,37 @@ impl Bluez {
         if state.script.notify_acquired {
             return call.fail("org.bluez.Error.NotPermitted", "Notify acquired");
         }
-        if state.is(DEVICE, "Connected") && !state.is(TX, "Notifying") {
+        let program = &call.program.name;
+        // one session for each program
+        if let Some(session) = state.notified.iter().find(|s| &s.program == program) {
+            if session.registered {
+                call.reply(Body::default());
+            } else {
+                call.fail(IN_PROGRESS, "In Progress");
+            }
+            return;
+        }
+        // without a link it is registered at the next connect
+        let registered = state.is(DEVICE, "Connected");
+        state.notified.push(NotifySession {
+            program: program.clone(),
+            registered,
+        });
+        if registered && !state.is(TX, "Notifying") {
             let notifying = Value::Bool(true);
             state.set(&self.0.bus, TX, CHARACTERISTIC_1, "Notifying", notifying);
-        }
-        let program = call.program.name.clone();
-        if !state.notified.contains(&program) {
-            state.notified.push(program);
         }
         call.reply(Body::default());
     }
 
+    /// As `characteristic_stop_notify` and `notify_client_disconnect`, with
+    /// `update_notifying`.
     fn stop_notify(&self, program: &str) -> bool {
         let mut state = self.state();
         let before = state.notified.len();
-        state.notified.retain(|notified| notified != program);
-        if state.notified.is_empty() && state.is(TX, "Notifying") {
+        state.notified.retain(|session| session.program != program);
+        let registered = state.notified.iter().any(|s| s.registered);
+        if !registered && state.is(TX, "Notifying") {
             let notifying = Value::Bool(false);
             state.set(&self.0.bus, TX, CHARACTERISTIC_1, "Notifying", notifying);
         }

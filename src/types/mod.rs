@@ -23,7 +23,8 @@ pub use message::{
 pub use remote::{
     AclEntry, AclResponse, AnonOwner, BinaryResponse, ControlData, DiscoverResponse, LoginFailed,
     LoginSuccess, MmaEntry, MmaResponse, Neighbour, NeighboursQuery, NeighboursResponse, OwnerInfo,
-    PathDiscovery, RawData, SensorSubscription, TelemetryResponse, TraceData, TraceHop,
+    PathDiscovery, PushedTelemetry, RawData, SensorSubscription, TelemetryResponse, TraceData,
+    TraceHop,
 };
 pub use rxlog::{
     AdvertInfo, DecryptedGroupText, GroupText, PacketContent, PacketInfo, PayloadType, RouteType,

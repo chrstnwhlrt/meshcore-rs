@@ -61,6 +61,14 @@
 {"type":"acl_response","payload":{"tag":"050000a1","acl_data":[{"key":"111111111111","perm":3}],"pubkey_prefix":"111111111111"}}
 {"type":"binary_response","payload":{"tag":"060000a1","data":"05000200a0a0a0a03c00000014a1a1a1a15a000000f8"}}
 {"type":"neighbours_response","payload":{"pubkey_prefix":"111111111111","tag":"060000a1","pubkey_prefix_length":4,"neighbours_count":5,"results_count":2,"neighbours":[{"pubkey":"a0a0a0a0","secs_ago":60,"snr":5.0},{"pubkey":"a1a1a1a1","secs_ago":90,"snr":-2.0}]}}
+{"type":"binary_response","payload":{"tag":"f00000a1","data":"07f153650174019c016700d200000000"}}
+{"type":"pushed_telemetry","payload":{"tag":"f00000a1","timestamp":1700000007,"lpp":[{"channel":1,"type":"voltage","value":4.12},{"channel":1,"type":"temperature","value":21.0}],"pubkey_prefix":"111111111111"}}
+{"type":"binary_response","payload":{"tag":"f00000a1","data":"08f15365016700dc0000000000000000"}}
+{"type":"pushed_telemetry","payload":{"tag":"f00000a1","timestamp":1700000008,"lpp":[{"channel":1,"type":"temperature","value":22.0}],"pubkey_prefix":"111111111111"}}
+{"type":"binary_response","payload":{"tag":"f00000a1","data":"09f153650174019c02c80102"}}
+{"type":"pushed_telemetry","payload":{"tag":"f00000a1","timestamp":1700000009,"lpp":[{"channel":1,"type":"voltage","value":4.12}],"pubkey_prefix":"111111111111","lpp_undecoded":"02c80102"}}
+{"type":"binary_response","payload":{"tag":"f00000a1","data":"0102"}}
+{"type":"pushed_telemetry","payload":{"tag":"f00000a1","timestamp":513,"lpp":[],"pubkey_prefix":"111111111111"}}
 {"type":"path_response","payload":{"pubkey_pre":"111111111111","out_path_len":-1,"out_path_hash_len":-1,"out_path":"","in_path_len":1,"in_path_hash_len":2,"in_path":"aabb"}}
 {"type":"private_key","payload":{"private_key":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"}}
 {"type":"sign_start","payload":{"max_length":8192}}

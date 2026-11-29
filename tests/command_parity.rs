@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use common::{client_on_device, device_info_frame, self_info_frame, status_fields};
 use meshcore::{
-    BinaryReqType, Contact, ContactType, FloodScope, MeshCore, NeighboursQuery, Options,
-    OtherParams, PathLen, PublicKey, RequestOptions, RetryOptions, TraceRequest,
+    BinaryReqType, Contact, ContactType, FloodScope, LppType, MeshCore, MinDelta, NeighboursQuery,
+    Options, OtherParams, PathLen, PublicKey, RequestOptions, RetryOptions, TraceRequest,
 };
 
 /// A repeater with a path of one 2-byte hop.
@@ -201,6 +201,53 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
             "000000000000000000000000000000000000000000000000e8030000fc1f3103e47d9800",
             "00000000"
         )],
+        &[],
+    ),
+    // Min deltas go out in the layout the sensor reads them with: humidity in
+    // 2 bytes of 0.1 % (pycayennelpp: 1 byte of 0.5 %), load in the 1 byte of
+    // a type the firmware does not know (pycayennelpp: 3 bytes), the value
+    // rounded to the type's step (meshcore_py cuts off the rest of a float
+    // multiplication: 0.29 V gives 28 steps). A value outside the type's range
+    // and a type of three values, which the sensor reads as one, are refused.
+    (
+        "subscribe_deltas_humidity",
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e0003026802",
+        ],
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e00040268000a",
+        ],
+    ),
+    (
+        "subscribe_deltas_load",
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e0005017a0007d0",
+        ],
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e0003017a02",
+        ],
+    ),
+    (
+        "subscribe_deltas_rounding",
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e00040174001c",
+        ],
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e00040174001d",
+        ],
+    ),
+    (
+        "subscribe_deltas_out_of_range",
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e000401679c40",
+        ],
+        &[],
+    ),
+    (
+        "subscribe_deltas_three_values",
+        &[
+            "3211111111111111111111111111111111111111111111111111111111111111110801020304100e000b0188082bcc01863c0004b0",
+        ],
         &[],
     ),
     // The node type of a bare key comes from the contact cache.
@@ -428,7 +475,23 @@ const RAISED: &[(&str, &str)] = &[
     ("channel_data_mode_4", "ValueError"),
     // the path reset for a key prefix no contact has
     ("retry_unknown_prefix", "ValueError"),
+    // min deltas below 0 for a type without a sign, not a number, or more
+    // than the 14 bytes the sensor keeps
+    ("subscribe_deltas_below_zero", "ValueError"),
+    ("subscribe_deltas_not_a_number", "ValueError"),
+    ("subscribe_deltas_too_long", "ValueError"),
 ];
+
+/// A subscription with these min deltas, as the cases `subscribe_deltas*`
+/// make it.
+async fn subscribe(mc: &MeshCore, deltas: &[MinDelta]) {
+    let key = PublicKey::new(KEY);
+    let options = RequestOptions::default();
+    drop(
+        mc.req_subscribe_sync(&key, [1, 2, 3, 4], 3600, deltas, options)
+            .await,
+    );
+}
 
 /// A contact the device holds.
 fn contact_frame(key: [u8; 32]) -> Option<Vec<u8>> {
@@ -706,6 +769,32 @@ async fn act(case: &str, mc: &MeshCore) {
         "update_contact" => drop(mc.update_contact(&cached(&key), None).await),
         "update_contact_lastmod" => drop(mc.update_contact(&cached(&key), Some(7000)).await),
         "update_contact_lastmod_0" => drop(mc.update_contact(&cached(&key), Some(0)).await),
+        "subscribe_deltas_humidity" => {
+            subscribe(mc, &[MinDelta::new(2, LppType::Humidity, 1.0)]).await;
+        }
+        "subscribe_deltas_load" => subscribe(mc, &[MinDelta::new(1, LppType::Load, 2.0)]).await,
+        "subscribe_deltas_rounding" => {
+            subscribe(mc, &[MinDelta::new(1, LppType::Voltage, 0.29)]).await;
+        }
+        "subscribe_deltas_out_of_range" => {
+            subscribe(mc, &[MinDelta::new(1, LppType::Temperature, 4000.0)]).await;
+        }
+        // a MinDelta holds one value
+        "subscribe_deltas_three_values" => {
+            subscribe(mc, &[MinDelta::new(1, LppType::Gps, 53.55)]).await;
+        }
+        "subscribe_deltas_below_zero" => {
+            subscribe(mc, &[MinDelta::new(1, LppType::Voltage, -0.01)]).await;
+        }
+        "subscribe_deltas_not_a_number" => {
+            subscribe(mc, &[MinDelta::new(1, LppType::Temperature, f64::NAN)]).await;
+        }
+        "subscribe_deltas_too_long" => {
+            let deltas: Vec<MinDelta> = (0..4)
+                .map(|channel| MinDelta::new(channel, LppType::Temperature, 0.5))
+                .collect();
+            subscribe(mc, &deltas).await;
+        }
         "add_contact" => drop(mc.add_contact(&new_contact("New")).await),
         // the latter with a device that refuses the hash mode query
         "change_path_device_mode" | "change_path_hash_mode_refused" => {
@@ -848,6 +937,27 @@ async fn act(case: &str, mc: &MeshCore) {
             let deltas = [1, 103, 10];
             drop(
                 mc.req_subscribe_sync(&key, [1, 2, 3, 4], 3600, &deltas, options)
+                    .await,
+            );
+        }
+        "subscribe_deltas" => {
+            let deltas = [
+                MinDelta::new(1, LppType::from_name("temperature").unwrap(), 0.5),
+                MinDelta::new(1, LppType::from_code(116).unwrap(), 0.1),
+                MinDelta::new(2, LppType::from_name("barometer").unwrap(), 1.5),
+            ];
+            subscribe(mc, &deltas).await;
+        }
+        "subscribe_deltas_lpp" => {
+            subscribe(mc, &[MinDelta::new(3, LppType::Frequency, 70_000.0)]).await;
+        }
+        "subscribe_deltas_negative" => {
+            subscribe(mc, &[MinDelta::new(1, LppType::Temperature, -1.0)]).await;
+        }
+        "telemetry_subscribe" => {
+            let deltas = [MinDelta::new(1, LppType::Temperature, 0.5)];
+            drop(
+                mc.telemetry_subscribe(&key, [1, 2, 3, 4], 600, &deltas, options)
                     .await,
             );
         }

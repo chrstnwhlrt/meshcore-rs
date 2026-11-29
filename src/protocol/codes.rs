@@ -290,10 +290,26 @@ code_enum! {
         /// Firmware version, name and owner of a repeater (firmware level 2 and later).
         OwnerInfo = 0x07,
         /// Subscribe to a sensor's telemetry pushes.
-        Subscribe = 0x08,
+        TelemSubscribe = 0x08,
         /// End a subscription to a sensor's telemetry pushes.
-        Unsubscribe = 0x09,
+        TelemUnsubscribe = 0x09,
     }
+}
+
+#[allow(non_upper_case_globals)]
+impl BinaryReqType {
+    /// The name before meshcore_py 2.3.20.
+    #[deprecated(
+        since = "0.10.24",
+        note = "renamed TelemSubscribe, as in meshcore_py 2.3.20"
+    )]
+    pub const Subscribe: Self = Self::TelemSubscribe;
+    /// The name before meshcore_py 2.3.20.
+    #[deprecated(
+        since = "0.10.24",
+        note = "renamed TelemUnsubscribe, as in meshcore_py 2.3.20"
+    )]
+    pub const Unsubscribe: Self = Self::TelemUnsubscribe;
 }
 
 code_enum! {
@@ -343,6 +359,18 @@ mod tests {
         assert_eq!(CommandType::GetStats.code(), 56);
         assert_eq!(CommandType::RunCliCommand.code(), 66);
         assert_eq!(CommandType::from_code(53), None);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn the_subscription_types_keep_their_old_names() {
+        assert_eq!(BinaryReqType::Subscribe, BinaryReqType::TelemSubscribe);
+        assert_eq!(BinaryReqType::Unsubscribe, BinaryReqType::TelemUnsubscribe);
+        assert_eq!(BinaryReqType::from_code(8), Some(BinaryReqType::Subscribe));
+        assert!(matches!(
+            BinaryReqType::from_code(9),
+            Some(BinaryReqType::Unsubscribe)
+        ));
     }
 
     #[test]

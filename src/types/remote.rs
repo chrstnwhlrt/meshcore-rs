@@ -47,11 +47,28 @@ pub struct TelemetryResponse {
     pub telemetry: Telemetry,
 }
 
+/// A sensor's telemetry push (`pushed_telemetry`), for a subscription made with
+/// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PushedTelemetry {
+    /// The sensor's 6-byte key prefix.
+    pub pubkey_prefix: [u8; 6],
+    /// The subscription's push tag, as `u32::from_le_bytes(push_tag)`.
+    pub tag: u32,
+    /// The sensor's clock when it read the values.
+    pub timestamp: u32,
+    /// The readings.
+    pub telemetry: Telemetry,
+}
+
 /// A raw answer to a binary or anonymous request (`PUSH_CODE_BINARY_RESPONSE`).
 ///
 /// From firmware 1.18 on, every answer the device cannot match comes this way
-/// too: a sensor's telemetry pushes, with the subscription's push tag, and an
-/// answer to a request the next has replaced.
+/// too: a sensor's telemetry pushes, with the subscription's push tag (for a
+/// subscription made with
+/// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe)
+/// also as [`PushedTelemetry`]), and an answer to a request the next has
+/// replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryResponse {
     /// The tag: the `expected_ack` of the request's [`SentInfo`](crate::SentInfo).
@@ -174,7 +191,7 @@ pub struct OwnerInfo {
     pub owner: String,
 }
 
-/// A sensor's answer to a subscription (`BinaryReqType::Subscribe`).
+/// A sensor's answer to a subscription (`BinaryReqType::TelemSubscribe`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SensorSubscription {
     /// How long the subscription lasts in seconds (0: refused).

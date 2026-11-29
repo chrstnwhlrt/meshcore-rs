@@ -553,7 +553,41 @@ async fn unreadable_status_and_subscription() {
         lines,
         [
             "ERROR:Error parsing binary STATUS response: protocol error: invalid_frame_length",
-            "ERROR:Error parsing binary SUBSCRIBE response: protocol error: invalid_frame_length"
+            "ERROR:Error parsing binary TELEM_SUBSCRIBE response: protocol error: invalid_frame_length"
+        ]
+    );
+}
+
+/// A sensor's push cut short, which meshcore_py reads with what bytes there
+/// are: a line of the form of the others.
+async fn unreadable_push() {
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        50 => vec![
+            sent_frame(false, 0x608, 1000),
+            binary_response(0x608, &[60, 0, 0, 0]),
+        ],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let key = PublicKey::new(KEY);
+    let options = RequestOptions::default();
+    mc.telemetry_subscribe(&key, [1, 2, 3, 4], 60, &[1, 103, 10], options)
+        .await
+        .unwrap();
+    let mut events = mc.subscribe();
+    let lines = lines_of(async {
+        device
+            .push(binary_response(u32::from_le_bytes([1, 2, 3, 4]), &[1, 2]))
+            .await;
+        // the raw push comes all the same
+        let event = events.recv().await.unwrap();
+        assert!(matches!(event, Event::BinaryResponse(_)), "{event:?}");
+    })
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "ERROR:Error parsing binary PUSHED_TELEMETRY response: protocol error: invalid_frame_length"
         ]
     );
 }
@@ -763,6 +797,7 @@ async fn lines_read_as_meshcore_py() {
     retries_without_the_reset().await;
     unreadable_neighbours().await;
     unreadable_status_and_subscription().await;
+    unreadable_push().await;
     unusable_reply_paths().await;
     let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
         // "hi" is sent but never acknowledged, "full" fails, "silent" gets

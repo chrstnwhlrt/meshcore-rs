@@ -100,6 +100,14 @@ add(answer(3, bytes([1, 116, 0x01, 0x9c, 2, 103, 0x00, 0xfa, 6, 134, 0x00, 0x64,
 add(answer(4, u32(1700000006) + bytes([1, 103, 0, 200, 0, 255, 0, 221, 2, 116, 1, 0x90, 1, 0x9c, 1, 0x96])))
 add(answer(5, KEY[:6] + bytes([3]) + bytes(7)))
 add(answer(6, struct.pack('<hh', 5, 2) + bytes([0xa0] * 4) + struct.pack('<i', 60) + bytes([20]) + bytes([0xa1] * 4) + struct.pack('<i', 90) + bytes([0xf8])))
+# Pushes for a subscription made with telemetry_subscribe, whose push tag both
+# sides bind (0xa10000f0, PUSHED_TELEMETRY's value as the type): the sensor's
+# clock, readings and the cipher's padding; another one (the tag stays bound),
+# one with a type meshcore_py does not know, and one cut short.
+add(answer(0xf0, u32(1700000007) + bytes([1, 116, 0x01, 0x9c, 1, 103, 0x00, 0xd2]) + bytes(4)))
+add(answer(0xf0, u32(1700000008) + bytes([1, 103, 0x00, 0xdc]) + bytes(8)))
+add(answer(0xf0, u32(1700000009) + bytes([1, 116, 0x01, 0x9c, 2, 200, 1, 2])))
+add(answer(0xf0, bytes([1, 2])))
 add(bytes([0x8d, 0]) + KEY[:6] + bytes([0xff, 0x41, 0xaa, 0xbb]))
 add(bytes([14]) + bytes(range(64)))
 add(bytes([19, 0]) + u32(8192))

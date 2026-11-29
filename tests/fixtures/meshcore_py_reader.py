@@ -1,7 +1,8 @@
 """Feeds device frames through meshcore_py's MessageReader and prints one JSON
 line per event, the reference the parity test (tests/parity.rs) compares with.
-Channel log decryption is on, and binary requests of every typed kind are
-pending (as the parity test sends them first).
+Channel log decryption is on, binary requests of every typed kind are
+pending, and a sensor's push tag is bound as telemetry_subscribe binds it (as
+the parity test sends them first).
 
 Regenerate the fixtures after updating meshcore_py:
 
@@ -64,6 +65,11 @@ async def main():
     ]:
         tag = (0xA1000000 + kind.value).to_bytes(4, "little").hex()
         reader.register_binary_request("11" * 6, tag, kind, 3600, context=context)
+    # a subscription the sensor granted for an hour, as telemetry_subscribe
+    # registers it
+    kind = BinaryReqType.PUSHED_TELEMETRY
+    tag = (0xA1000000 + kind.value).to_bytes(4, "little").hex()
+    reader.register_binary_request("11" * 6, tag, kind, 3600, is_persistent=True)
     for line in open(frames_path):
         collect.events.clear()
         await reader.handle_rx(bytearray.fromhex(line.strip()))

@@ -18,9 +18,9 @@ use crate::types::{
     BinaryResponse, ChannelData, ChannelInfo, ChannelMessage, Contact, ContactList, ContactMessage,
     ControlData, CoreStats, CustomVars, DefaultFloodScope, DeviceInfo, DiscoverResponse, FreqRange,
     LoginFailed, LoginSuccess, MmaEntry, MmaResponse, Neighbour, NeighboursResponse, OwnerInfo,
-    PacketContent, PacketInfo, PacketStats, PathDiscovery, PrivateKey, PublicKey, RadioStats,
-    RawData, ReceivedMessage, RxLogData, SelfInfo, SensorSubscription, SentInfo, StatusResponse,
-    TelemetryResponse, TraceData, TuningParams,
+    PacketContent, PacketInfo, PacketStats, PathDiscovery, PrivateKey, PublicKey, PushedTelemetry,
+    RadioStats, RawData, ReceivedMessage, RxLogData, SelfInfo, SensorSubscription, SentInfo,
+    StatusResponse, TelemetryResponse, TraceData, TuningParams,
 };
 
 /// Tags and ACK codes as meshcore_py prints them: hex of the wire bytes.
@@ -454,6 +454,20 @@ impl Serialize for TelemetryResponse {
     }
 }
 
+impl Serialize for PushedTelemetry {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(None)?;
+        m.serialize_entry("tag", &tag_hex(self.tag))?;
+        m.serialize_entry("timestamp", &self.timestamp)?;
+        m.serialize_entry("lpp", &self.telemetry)?;
+        m.serialize_entry("pubkey_prefix", &hex(self.pubkey_prefix))?;
+        if !self.telemetry.undecoded.is_empty() {
+            m.serialize_entry("lpp_undecoded", &hex(&self.telemetry.undecoded))?;
+        }
+        m.end()
+    }
+}
+
 impl Serialize for MmaEntry {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(5))?;
@@ -874,6 +888,7 @@ impl Serialize for Event {
             Self::RxLog(log) => log.serialize(s),
             Self::TraceData(trace) => trace.serialize(s),
             Self::TelemetryResponse(t) => t.serialize(s),
+            Self::PushedTelemetry(p) => p.serialize(s),
             Self::BinaryResponse(r) => r.serialize(s),
             Self::MmaResponse(r) => r.serialize(s),
             Self::AclResponse(r) => r.serialize(s),

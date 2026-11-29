@@ -24,6 +24,10 @@ use crate::types::{
 pub(crate) enum RequestKind {
     Binary(BinaryReqType),
     Anon(AnonReqType),
+    /// A sensor's pushes, under the push tag of a subscription: bound until
+    /// the subscription expires, for every push (meshcore_py's
+    /// `PUSHED_TELEMETRY` with `is_persistent`).
+    PushedTelemetry,
 }
 
 /// A request about to be sent: bound to its tag when the `MSG_SENT` reply
@@ -37,6 +41,8 @@ pub(crate) struct PreparedRequest {
     /// The suggested timeout is multiplied by this (anonymous requests: hops + 1).
     pub(crate) timeout_factor: u32,
     pub(crate) neighbours_prefix_len: u8,
+    /// For a subscription: the push tag to bind once the sensor grants it.
+    pub(crate) push_tag: Option<[u8; 4]>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +52,7 @@ struct PendingRequest {
     /// `None` for a wait too long to count (no limit).
     expires_at: Option<Instant>,
     neighbours_prefix_len: u8,
+    push_tag: Option<[u8; 4]>,
 }
 
 /// How the device answered a command.
@@ -512,10 +519,14 @@ impl State {
             data: body.to_vec(),
         }))];
 
-        let Some(request) = self.pending.remove(&tag) else {
+        let Some(request) = self.pending.get(&tag).cloned() else {
             log::debug!(target: "meshcore", "no tracked request for binary response tag {tag:08x}");
             return Ok(events);
         };
+        // A push tag stays bound for the pushes after.
+        if request.kind != RequestKind::PushedTelemetry {
+            self.pending.remove(&tag);
+        }
         let prefix = request.pubkey_prefix;
         let typed = match request.kind {
             // A line in the form of meshcore_py's for the other answers;
@@ -561,10 +572,71 @@ impl State {
                     }
                 }
             }
+            RequestKind::Binary(BinaryReqType::TelemSubscribe) => {
+                if let Some(push_tag) = request.push_tag {
+                    self.bind_push_tag(push_tag, prefix, body);
+                }
+                None
+            }
+            // meshcore_py reads a push cut short with what bytes there are
+            RequestKind::PushedTelemetry => match parse::pushed_telemetry(body, prefix, tag) {
+                Ok(push) => Some(Event::PushedTelemetry(Box::new(push))),
+                Err(err) => {
+                    log::error!(
+                        target: "meshcore",
+                        "Error parsing binary PUSHED_TELEMETRY response: {err}"
+                    );
+                    None
+                }
+            },
             _ => None,
         };
         events.extend(typed);
         Ok(events)
+    }
+
+    /// Binds a subscription's push tag when the sensor's answer grants it (an
+    /// expiry over 0), before any later frame is read: the pushes are parsed
+    /// until the subscription expires. A tag bound before is replaced.
+    fn bind_push_tag(&mut self, push_tag: [u8; 4], pubkey_prefix: [u8; 6], answer: &[u8]) {
+        let expiry = match answer {
+            [low, high, ..] => u16::from_le_bytes([*low, *high]),
+            _ => return,
+        };
+        if expiry == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.pending
+            .retain(|_, request| request.expires_at.is_none_or(|at| at > now));
+        self.pending.insert(
+            u32::from_le_bytes(push_tag),
+            PendingRequest {
+                kind: RequestKind::PushedTelemetry,
+                pubkey_prefix,
+                expires_at: now.checked_add(Duration::from_secs(expiry.into())),
+                neighbours_prefix_len: 0,
+                push_tag: None,
+            },
+        );
+    }
+
+    /// A subscription's answer read from now on binds no push tag.
+    pub(crate) fn unbind_push_tag(&mut self, push_tag: [u8; 4]) {
+        let prepared = self.prepared.iter_mut().map(|p| &mut p.push_tag);
+        let pending = self.pending.values_mut().map(|r| &mut r.push_tag);
+        for tag in prepared.chain(pending) {
+            if *tag == Some(push_tag) {
+                *tag = None;
+            }
+        }
+    }
+
+    /// Stops parsing the pushes of the node with this key prefix.
+    pub(crate) fn forget_push_tags(&mut self, pubkey_prefix: [u8; 6]) {
+        self.pending.retain(|_, request| {
+            request.kind != RequestKind::PushedTelemetry || request.pubkey_prefix != pubkey_prefix
+        });
     }
 
     fn bind_prepared(&mut self, sent: &SentInfo) {
@@ -586,6 +658,7 @@ impl State {
                 pubkey_prefix: prepared.pubkey_prefix,
                 expires_at: now.checked_add(wait),
                 neighbours_prefix_len: prepared.neighbours_prefix_len,
+                push_tag: prepared.push_tag,
             },
         );
     }
@@ -1474,6 +1547,7 @@ mod tests {
             min_timeout: Duration::ZERO,
             timeout_factor: 1,
             neighbours_prefix_len: 0,
+            push_tag: None,
         });
         let mut sent = vec![6, 0];
         sent.extend(0xabcd_u32.to_le_bytes());
@@ -1507,6 +1581,7 @@ mod tests {
             min_timeout: Duration::ZERO,
             timeout_factor: 1,
             neighbours_prefix_len: 4,
+            push_tag: None,
         });
         let mut sent = vec![6, 0];
         sent.extend(0xabcd_u32.to_le_bytes());
@@ -1529,6 +1604,75 @@ mod tests {
             panic!()
         };
         assert_eq!(raw.data, response[6..]);
+    }
+
+    #[test]
+    fn a_granted_subscription_binds_its_push_tag_for_every_push() {
+        let push_tag = [0xaa, 0xbb, 0xcc, 0xdd];
+        let subscribe = |state: &mut State, sent_tag: u32| {
+            state.prepared = Some(PreparedRequest {
+                kind: RequestKind::Binary(BinaryReqType::TelemSubscribe),
+                pubkey_prefix: [1, 2, 3, 4, 5, 6],
+                timeout: None,
+                min_timeout: Duration::ZERO,
+                timeout_factor: 1,
+                neighbours_prefix_len: 0,
+                push_tag: Some(push_tag),
+            });
+            let mut sent = vec![6, 0];
+            sent.extend(sent_tag.to_le_bytes());
+            sent.extend(4000u32.to_le_bytes());
+            state.handle_frame(&sent);
+        };
+        let binary = |tag: [u8; 4], data: &[u8]| [&[0x8c, 0][..], &tag, data].concat();
+        // the sensor's clock, a voltage, the cipher's padding
+        let push = binary(
+            push_tag,
+            &[0x10, 0x20, 0x30, 0x40, 1, 116, 0x01, 0x9c, 0, 0],
+        );
+
+        // refused (expiry 0): the pushes come raw only
+        let mut state = State::new();
+        subscribe(&mut state, 0x100);
+        state.handle_frame(&binary(0x100u32.to_le_bytes(), &[0, 0, 0, 0]));
+        assert_eq!(state.handle_frame(&push).len(), 1);
+
+        // an answer read after the call gave up binds nothing
+        subscribe(&mut state, 0x101);
+        state.unbind_push_tag(push_tag);
+        state.handle_frame(&binary(0x101u32.to_le_bytes(), &[60, 0, 0, 0]));
+        assert_eq!(state.handle_frame(&push).len(), 1);
+
+        // granted: every push comes typed too
+        subscribe(&mut state, 0x102);
+        state.handle_frame(&binary(0x102u32.to_le_bytes(), &[60, 0, 0, 0, b'#', b'h']));
+        for _ in 0..2 {
+            let events = state.handle_frame(&push);
+            assert_eq!(events.len(), 2);
+            let Event::PushedTelemetry(pushed) = &events[1] else {
+                panic!()
+            };
+            assert_eq!(pushed.tag, u32::from_le_bytes(push_tag));
+            assert_eq!(pushed.pubkey_prefix, [1, 2, 3, 4, 5, 6]);
+            assert_eq!(pushed.timestamp, 0x4030_2010);
+            assert_eq!(pushed.telemetry.voltage(), Some(4.12));
+        }
+        // a push cut short comes raw only
+        assert_eq!(state.handle_frame(&binary(push_tag, &[1, 2])).len(), 1);
+        // the pushes of another node stay bound
+        state.forget_push_tags([9; 6]);
+        assert_eq!(state.handle_frame(&push).len(), 2);
+        state.forget_push_tags([1, 2, 3, 4, 5, 6]);
+        assert_eq!(state.handle_frame(&push).len(), 1);
+
+        // until the subscription expires: gone with the next request bound
+        subscribe(&mut state, 0x103);
+        state.handle_frame(&binary(0x103u32.to_le_bytes(), &[60, 0, 0, 0]));
+        let registration = state.pending.get_mut(&u32::from_le_bytes(push_tag));
+        registration.unwrap().expires_at = Instant::now().checked_sub(Duration::from_secs(1));
+        assert_eq!(state.handle_frame(&push).len(), 2);
+        subscribe(&mut state, 0x104);
+        assert_eq!(state.handle_frame(&push).len(), 1);
     }
 
     #[test]

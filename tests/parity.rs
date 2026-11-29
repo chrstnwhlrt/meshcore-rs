@@ -28,6 +28,13 @@ const DEVIATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Events meshcore_py dispatches and this library does not: a sensor's push
+/// cut short before the end of its clock, which meshcore_py reads with the
+/// bytes there are (the library logs it as unreadable).
+const NOT_DISPATCHED: &[&str] = &[
+    r#"{"type":"pushed_telemetry","payload":{"tag":"f00000a1","timestamp":513,"lpp":[],"pubkey_prefix":"111111111111"}}"#,
+];
+
 #[test]
 fn return_values_serialize_like_meshcore_py() {
     // the dicts of req_owner_info_sync, req_owner_sync and req_subscribe_sync
@@ -153,8 +160,15 @@ async fn events_serialize_like_meshcore_py() {
     for (py, _) in DEVIATIONS {
         assert!(fixture.contains(py), "meshcore_py does not show {py}");
     }
+    for line in NOT_DISPATCHED {
+        assert!(
+            fixture.lines().any(|l| l == *line),
+            "meshcore_py does not show {line}"
+        );
+    }
     let expected: Vec<String> = fixture
         .lines()
+        .filter(|line| !NOT_DISPATCHED.contains(line))
         .map(|line| {
             DEVIATIONS
                 .iter()
@@ -162,13 +176,17 @@ async fn events_serialize_like_meshcore_py() {
         })
         .collect();
 
-    // binary requests get the tag 0xa1000000 + their type
+    // binary requests get the tag 0xa1000000 + their type; a sensor grants a
+    // subscription for an hour
     let (mc, device) = common::client(Options::default(), |cmd| match cmd[0] {
-        50 => vec![common::sent_frame(
-            false,
-            0xa100_0000 + u32::from(cmd[33]),
-            1_000_000,
-        )],
+        50 => {
+            let tag = 0xa100_0000 + u32::from(cmd[33]);
+            let mut frames = vec![common::sent_frame(false, tag, 1_000_000)];
+            if cmd[33] == BinaryReqType::TelemSubscribe.code() {
+                frames.push(common::binary_response(tag, &[0x10, 0x0e, 0, 0]));
+            }
+            frames
+        }
         _ => vec![],
     });
     mc.connect().await.unwrap();
@@ -186,6 +204,17 @@ async fn events_serialize_like_meshcore_py() {
         let options = RequestOptions::default();
         mc.send_binary_req(&key, kind, data, options).await.unwrap();
     }
+    // the push tag 0xa10000f0 (PUSHED_TELEMETRY's value as the type)
+    let push_tag = 0xa100_00f0u32.to_le_bytes();
+    mc.telemetry_subscribe(
+        &key,
+        push_tag,
+        3600,
+        &[1, 103, 10],
+        RequestOptions::default(),
+    )
+    .await
+    .unwrap();
     let mut events = mc.subscribe();
     let mut actual = Vec::new();
     for line in frames.lines() {

@@ -98,7 +98,9 @@ pub enum Error {
     DeviceNotFound(String),
     /// Another program on this computer has a BLE connection to the device and
     /// gets its frames (using that connection too would mix both programs'
-    /// frames), or is making one.
+    /// frames), or is making one, or kept the notify session of a link that
+    /// dropped, which BlueZ turns on again with each new link (each frame would
+    /// come once for each session).
     DeviceInUse(String),
     /// BLE pairing failed: the device did not take the PIN, or it needs one
     /// that was not given (it is not paired, or it forgot the pairing).
