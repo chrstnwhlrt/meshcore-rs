@@ -24,9 +24,9 @@ use crate::types::{
 pub(crate) enum RequestKind {
     Binary(BinaryReqType),
     Anon(AnonReqType),
-    /// A sensor's pushes, under the push tag of a subscription: bound from
-    /// the request on until the subscription expires, for every push
-    /// (meshcore_py's `PUSHED_TELEMETRY` with `is_persistent`).
+    /// A sensor's pushes, under the push tag of a subscription: bound before
+    /// its request goes out and until the subscription expires, for every
+    /// push (meshcore_py's `PUSHED_TELEMETRY` with `is_persistent`).
     PushedTelemetry,
 }
 
@@ -616,11 +616,21 @@ impl State {
     /// Binds a random push tag no request or subscription waits under, as
     /// [`bind_push_tag`](Self::bind_push_tag) does, and returns it.
     pub(crate) fn bind_free_push_tag(&mut self, pubkey_prefix: [u8; 6], secs: u16) -> [u8; 4] {
+        self.bind_free_push_tag_from(pubkey_prefix, secs, crate::util::random_u32)
+    }
+
+    /// The same, with the random numbers from `random`.
+    fn bind_free_push_tag_from(
+        &mut self,
+        pubkey_prefix: [u8; 6],
+        secs: u16,
+        mut random: impl FnMut() -> u32,
+    ) -> [u8; 4] {
         let now = Instant::now();
         self.pending
             .retain(|_, request| request.expires_at.is_none_or(|at| at > now));
         let push_tag = loop {
-            let tag = crate::util::random_u32();
+            let tag = random();
             if !self.pending.contains_key(&tag) {
                 break tag.to_le_bytes();
             }
@@ -1736,18 +1746,33 @@ mod tests {
     }
 
     #[test]
-    fn a_free_push_tag_is_bound_and_differs_from_those_in_use() {
+    fn a_free_push_tag_is_none_a_request_or_subscription_waits_under() {
+        // a status request waits under 0x100, a subscription under 0x200
         let mut state = State::new();
-        let first = state.bind_free_push_tag([1; 6], 60);
-        let bound = &state.pending[&u32::from_le_bytes(first)];
-        assert_eq!(bound.kind, RequestKind::PushedTelemetry);
-        assert_eq!(bound.pubkey_prefix, [1; 6]);
-        let second = state.bind_free_push_tag([2; 6], 60);
-        assert_ne!(second, first);
+        state.prepared = Some(PreparedRequest {
+            kind: RequestKind::Binary(BinaryReqType::Status),
+            pubkey_prefix: [3; 6],
+            timeout: None,
+            min_timeout: Duration::ZERO,
+            timeout_factor: 1,
+            neighbours_prefix_len: 0,
+            push_tag: None,
+        });
+        state
+            .handle_frame(&[&[6, 0][..], &0x100u32.to_le_bytes(), &4000u32.to_le_bytes()].concat());
+        state.bind_push_tag(0x200u32.to_le_bytes(), [2; 6], 60);
+        let mut random = [0x100, 0x200, 0x300].into_iter();
+        let free = state.bind_free_push_tag_from([1; 6], 60, || random.next().unwrap());
+        assert_eq!(free, 0x300u32.to_le_bytes());
+        let bound = &state.pending[&0x300];
         assert_eq!(
-            state.pending[&u32::from_le_bytes(first)].pubkey_prefix,
-            [1; 6]
+            (bound.kind, bound.pubkey_prefix),
+            (RequestKind::PushedTelemetry, [1; 6])
         );
+        // the request and the subscription keep theirs
+        let request = &state.pending[&0x100];
+        assert_eq!(request.kind, RequestKind::Binary(BinaryReqType::Status));
+        assert_eq!(state.pending[&0x200].pubkey_prefix, [2; 6]);
     }
 
     #[test]

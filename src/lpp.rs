@@ -799,6 +799,13 @@ mod tests {
         // halves to even, as meshcore_py's round: 0.0005 m is 0.5 mm
         let half = [MinDelta::new(2, LppType::Gps, 0.0005)];
         assert_eq!(encode(&half)[2..6], [0, 0, 0, 0]);
+        // and so for the other types: 0.05 °C is half a step of 0.1 °C, 0.15 °C
+        // one and a half
+        let halves = [
+            MinDelta::new(1, LppType::Temperature, 0.05),
+            MinDelta::new(1, LppType::Temperature, 0.15),
+        ];
+        assert_eq!(encode(&halves), [1, 103, 0, 0, 1, 103, 0, 2]);
     }
 
     #[test]

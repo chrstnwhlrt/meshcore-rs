@@ -1971,7 +1971,7 @@ async fn command_frames_match_the_protocol() {
         device.commands_with(36)[0],
         [36, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa]
     );
-    // 64 hops, and two of 8 bytes
+    // 64 hops, and two of 8 bytes, each without a tag: it gets a random one
     for (flags, path) in [(0, vec![0xaa; 64]), (3, vec![0xaa; 16])] {
         let request = TraceRequest {
             flags: Some(flags),
@@ -1980,7 +1980,9 @@ async fn command_frames_match_the_protocol() {
         };
         mc.send_trace(&request).await.unwrap();
     }
-    assert_eq!(device.commands_with(36).len(), 3);
+    let traces = device.commands_with(36);
+    assert_eq!(traces.len(), 3);
+    assert_ne!(traces[1][1..5], traces[2][1..5]);
 
     mc.set_flood_scope(&FloodScope::Unscoped).await.unwrap();
     mc.set_flood_scope_str("hamburg").await.unwrap();
@@ -3278,6 +3280,8 @@ async fn remote_answers_are_read_like_meshcore_py() {
         .unwrap();
     assert_eq!(subscription.expiry_secs, 3600);
     assert_eq!(subscription.scope, "#hamburg");
+    // the push tag only telemetry_subscribe gives back
+    assert_eq!(subscription.push_tag, None);
     let request = device.commands_with(50).last().unwrap().clone();
     assert_eq!(request[34..], [1, 2, 3, 4, 0x10, 0x0e, 0, 3, 1, 103, 10]);
 
@@ -3309,21 +3313,27 @@ async fn remote_answers_are_read_like_meshcore_py() {
 
 #[tokio::test(start_paused = true)]
 async fn a_subscription_answer_cut_short_is_an_error() {
-    let (mc, _device) = client(Options::default(), |cmd| match cmd[0] {
+    // meshcore_py reads zeros for the missing byte of the expiry
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
         50 => vec![sent_frame(false, 0x610, 1000), binary_response(0x610, &[1])],
         _ => vec![],
     });
     mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let options = RequestOptions::default();
+    let deltas = [1, 103, 10];
     let answer = mc
-        .req_subscribe_sync(
-            &key(),
-            [1, 2, 3, 4],
-            60,
-            &[1, 103, 10],
-            RequestOptions::default(),
-        )
+        .req_subscribe_sync(&key(), [1, 2, 3, 4], 60, &deltas, options)
         .await;
     assert!(matches!(answer, Err(Error::Protocol(reason)) if reason == "invalid_frame_length"));
+    // telemetry_subscribe too, which unbinds the push tag
+    let answer = mc
+        .telemetry_subscribe(&key(), 60, &deltas, Some([1, 2, 3, 4]), options)
+        .await;
+    assert!(matches!(answer, Err(Error::Protocol(reason)) if reason == "invalid_frame_length"));
+    device.push(push_frame([1, 2, 3, 4])).await;
+    let tag = u32::from_le_bytes([1, 2, 3, 4]);
+    assert_eq!(events_with_tag(&mut events, &device, tag).await.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3331,14 +3341,23 @@ async fn a_subscription_takes_3_to_14_bytes_of_deltas() {
     // as many as the sensor keeps
     let (mc, device) = client(Options::default(), |_| vec![]);
     mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let options = RequestOptions::default();
     for deltas in [&[1, 103][..], &[1; 15]] {
-        let options = RequestOptions::default();
         let refused = mc
             .req_subscribe_sync(&key(), [1, 2, 3, 4], 60, deltas, options)
             .await;
         assert!(matches!(refused, Err(Error::InvalidArgument(_))));
+        let refused = mc
+            .telemetry_subscribe(&key(), 60, deltas, Some([1, 2, 3, 4]), options)
+            .await;
+        assert!(matches!(refused, Err(Error::InvalidArgument(_))));
     }
     assert_eq!(device.commands_with(50).len(), 0);
+    // and no push tag is left bound
+    device.push(push_frame([1, 2, 3, 4])).await;
+    let tag = u32::from_le_bytes([1, 2, 3, 4]);
+    assert_eq!(events_with_tag(&mut events, &device, tag).await.len(), 1);
 }
 
 /// The events with `tag` up to the frame 0x7f, which this sends after the
@@ -3469,7 +3488,8 @@ async fn pushes_are_read_only_for_a_telemetry_subscription_the_sensor_granted() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn telemetry_subscribe_without_a_push_tag_takes_a_free_one() {
+async fn telemetry_subscribe_without_a_push_tag_picks_one_and_reads_its_pushes() {
+    // that the one it picks is free: the state's own test
     let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
         50 => vec![
             sent_frame(false, 0x800, 1000),
@@ -3489,9 +3509,8 @@ async fn telemetry_subscribe_without_a_push_tag_takes_a_free_one() {
             .unwrap();
         push_tags.extend(granted.push_tag);
     }
-    // each its own, sent with its request
+    // sent with its request
     assert_eq!(push_tags.len(), 2);
-    assert_ne!(push_tags[0], push_tags[1]);
     let requests = device.commands_with(50);
     assert_eq!(
         [&requests[0][34..38], &requests[1][34..38]],

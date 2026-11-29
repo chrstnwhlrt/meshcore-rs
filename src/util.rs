@@ -31,8 +31,12 @@ pub(crate) fn random_u32() -> u32 {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos()),
     );
-    let value = hasher.finish();
-    // Never 0, like meshcore_py's random.randint(1, 0xFFFFFFFF).
+    nonzero_fold(hasher.finish())
+}
+
+/// The 64 bits folded to 32, never 0, like meshcore_py's
+/// `random.randint(1, 0xFFFFFFFF)`.
+fn nonzero_fold(value: u64) -> u32 {
     let folded = (value ^ (value >> 32)) as u32;
     if folded == 0 { 1 } else { folded }
 }
@@ -116,9 +120,10 @@ mod tests {
 
     #[test]
     fn random_values_differ_and_are_not_zero() {
-        let a = random_u32();
-        let b = random_u32();
-        assert_ne!(a, 0);
-        assert_ne!(a, b);
+        assert_ne!(random_u32(), random_u32());
+        // what folds to 0 gives 1
+        assert_eq!(nonzero_fold(0), 1);
+        assert_eq!(nonzero_fold(0x1234_5678_1234_5678), 1);
+        assert_eq!(nonzero_fold(0x0000_0001_0000_0003), 2);
     }
 }

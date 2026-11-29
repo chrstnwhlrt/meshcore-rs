@@ -476,11 +476,11 @@ impl MeshCore {
     /// waits under; the answer gives the tag when the sensor grants the
     /// subscription ([`SensorSubscription::push_tag`]).
     ///
-    /// As in meshcore_py, the push tag is bound as the request goes out, for
-    /// the time asked for, so a push that overtakes the answer is read too.
-    /// The answer binds it for the time the sensor grants, which may be less;
-    /// a refusal, no answer, a failure or the call given up halfway unbinds
-    /// it, and an answer that comes after binds nothing. A push carries only
+    /// As in meshcore_py, the push tag is bound before the request goes out,
+    /// so a push that overtakes the answer is read too. The answer binds it
+    /// for the time the sensor grants, which may be less than asked for; a
+    /// refusal, no answer, a failure or the call given up halfway unbinds it,
+    /// and an answer that comes after binds nothing. A push carries only
     /// its tag, so the key prefix in [`PushedTelemetry`](crate::PushedTelemetry)
     /// is the one of the last subscription with that tag: give each
     /// subscription a push tag of its own.
