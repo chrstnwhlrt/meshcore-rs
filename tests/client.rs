@@ -815,6 +815,31 @@ async fn a_command_the_link_drops_with_counts_as_sent() {
     assert!(matches!(mc.get_bat().await, Err(Error::ConnectionLost)));
 }
 
+/// Why a command failed on a reply that could not be read.
+fn reason<T: std::fmt::Debug>(result: meshcore::Result<T>) -> String {
+    match result {
+        Err(Error::Protocol(reason)) => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replies_that_cannot_be_read_end_their_command_with_a_reason() {
+    // the reasons are part of the API: programs tell the cases apart by them
+    let (mc, _device) = client(Options::default(), |cmd| match cmd[0] {
+        // the time cut short, stats of a type not known, an error reply
+        // without its code
+        5 => vec![vec![9, 1, 2]],
+        56 => vec![vec![24, 9]],
+        20 => vec![vec![1]],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    assert_eq!(reason(mc.get_time().await), "invalid_frame_length");
+    assert_eq!(reason(mc.get_stats_core().await), "unknown_stats_type: 9");
+    assert_eq!(reason(mc.get_bat().await), "error reply without a code");
+}
+
 #[tokio::test(start_paused = true)]
 async fn private_keys_are_64_bytes_both_ways() {
     let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
@@ -1173,6 +1198,48 @@ async fn retries_fall_back_to_flood() {
     // two direct attempts, then the path is reset, then the third attempt
     assert_eq!(device.commands_with(13).len(), 1);
     assert_eq!(device.commands_with(2).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flooded_attempts_stop_at_their_own_limit() {
+    // the device floods the message from the first attempt on (no path), so
+    // no path is reset and the flooded attempts end it, as in meshcore_py
+    for (max_flood_attempts, sent) in [(2, 2), (3, 3)] {
+        let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+            2 => vec![sent_frame(true, 0x400, 500)],
+            13 => vec![ok()],
+            _ => vec![],
+        });
+        mc.connect().await.unwrap();
+        let options = RetryOptions {
+            max_attempts: 5,
+            max_flood_attempts,
+            ..RetryOptions::default()
+        };
+        let acked = mc.send_msg_with_retry(&key(), "hi", options).await;
+        assert_eq!(acked.unwrap(), None);
+        assert_eq!(device.commands_with(2).len(), sent);
+        assert_eq!(device.commands_with(13).len(), 0);
+    }
+    // the path is reset after flood_after direct attempts
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        2 => vec![sent_frame(false, 0x400, 500)],
+        13 => vec![ok()],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let options = RetryOptions {
+        flood_after: 1,
+        ..RetryOptions::default()
+    };
+    mc.send_msg_with_retry(&key(), "hi", options).await.unwrap();
+    let codes: Vec<u8> = device
+        .commands()
+        .iter()
+        .map(|command| command[0])
+        .filter(|&code| code == 2 || code == 13)
+        .collect();
+    assert_eq!(codes, [2, 13, 2, 2]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2029,6 +2096,21 @@ async fn command_frames_match_the_protocol() {
 
     mc.set_path_hash_mode(1).await.unwrap();
     assert_eq!(device.commands_with(61)[0], vec![61, 0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_data_takes_163_bytes_along_a_path_of_8_bytes_at_most() {
+    // the command then fills the device's 176-byte frame
+    let (mc, device) = client(Options::default(), |_| vec![ok()]);
+    mc.connect().await.unwrap();
+    mc.send_channel_data(1, 1, &[0; 163], Some(&[7; 8]), 0)
+        .await
+        .unwrap();
+    for (payload, path) in [(164, None), (163, Some(&[7u8; 9][..]))] {
+        let refused = mc.send_channel_data(1, 1, &vec![0; payload], path, 0).await;
+        assert!(matches!(refused, Err(Error::InvalidArgument(_))));
+    }
+    assert_eq!(device.commands_with(62).len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3055,6 +3137,31 @@ async fn signing_sends_the_data_in_chunks() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_signature_is_waited_for_as_long_as_meshcore_py_waits() {
+    // three times the default timeout but at least 15 s, and a second for
+    // each 2048 bytes signed (to the millisecond), at most 5 more; the device
+    // sends no signature
+    let (mc, _device) = client(Options::default(), |cmd| match cmd[0] {
+        33 => vec![[&[19u8, 0][..], &0u32.to_le_bytes()].concat()],
+        34 => vec![ok()],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let cases = [
+        (15, 250, None, Duration::from_millis(45_122)),
+        (2, 20_480, None, Duration::from_secs(20)),
+        (2, 250, Some(Duration::from_secs(3)), Duration::from_secs(3)),
+    ];
+    for (default, size, timeout, waits) in cases {
+        mc.set_default_timeout(Duration::from_secs(default));
+        let started = tokio::time::Instant::now();
+        let signed = mc.sign(&vec![1; size], 120, timeout).await;
+        assert!(matches!(signed, Err(Error::Timeout)), "{signed:?}");
+        assert_eq!(started.elapsed(), waits);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn remaining_command_frames_match_the_firmware() {
     let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
         17 => vec![vec![11, 0xaa, 0xbb]],
@@ -3144,7 +3251,7 @@ async fn remaining_command_frames_match_the_firmware() {
     for pin in [0, 100_000, 999_999] {
         mc.set_devicepin(pin).await.unwrap();
     }
-    for pin in [12_345, 1_000_000] {
+    for pin in [12_345, 99_999, 1_000_000] {
         assert!(matches!(
             mc.set_devicepin(pin).await,
             Err(Error::InvalidArgument(_))
@@ -3978,6 +4085,58 @@ async fn texts_longer_than_the_firmware_takes_are_refused() {
     for code in [55, 65, 25, 18, 26, 32, 63, 9] {
         assert_eq!(device.commands_with(code).len(), 0);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn inputs_right_at_the_limits_go_out() {
+    // inputs right at the limits beyond which the client refuses them (most
+    // in the test above, paths and signing in tests of their own): each goes
+    // out and is answered
+    let (mc, _device) = client(Options::default(), |cmd| match cmd[0] {
+        2 | 26 => vec![sent_frame(false, 1, 1000)],
+        33 => vec![[&[19u8, 0][..], &8192u32.to_le_bytes()].concat()],
+        35 => vec![[&[20u8][..], &[0x5a; 64]].concat()],
+        66 => vec![[&[29u8][..], b"> ok"].concat()],
+        _ => vec![ok()],
+    });
+    mc.connect().await.unwrap();
+    let text = |len| "x".repeat(len);
+    let repeater = Some(ContactType::Repeater);
+    // a private message from its fifth attempt on, a CLI command to a node
+    mc.send_msg(key(), &text(MAX_TEXT_LENGTH - 2), None, 4)
+        .await
+        .unwrap();
+    mc.send_cmd(key(), &text(MAX_TEXT_LENGTH), None, repeater)
+        .await
+        .unwrap();
+    // texts of 1 byte, where only an empty one is refused
+    mc.send_msg(key(), "x", None, 0).await.unwrap();
+    mc.send_cmd(key(), "x", None, repeater).await.unwrap();
+    mc.set_name("x").await.unwrap();
+    // a password of 15 bytes, a CLI command on the device of 2
+    mc.send_login(&key(), &"p".repeat(15)).await.unwrap();
+    mc.run_cli_command("ve").await.unwrap();
+    // a custom variable of 2 bytes together, a raw packet of 2
+    mc.set_custom_var("a", "b").await.unwrap();
+    mc.send_raw_packet(&[0x11, 0]).await.unwrap();
+    // signing: a chunk of 1 byte, one that fills the frame with its command
+    // byte, and as much data as the device takes
+    mc.sign_data(&[1]).await.unwrap();
+    mc.sign(&[1; 2], 1, None).await.unwrap();
+    mc.sign(&[1; 175], 175, None).await.unwrap();
+    mc.sign(&[1; 8192], 120, None).await.unwrap();
+    // paths of 63 hops, and of 64 bytes (32 hops of 2)
+    let contact = Contact::new(key(), ContactType::Repeater, "Rep");
+    for (path, mode) in [(&[7; 63][..], 0), (&[7; 64], 1)] {
+        mc.change_contact_path(&contact, path, Some(mode))
+            .await
+            .unwrap();
+        mc.send_raw_data(&[1, 2, 3, 4], path, mode).await.unwrap();
+    }
+    let mut long = contact.clone();
+    long.out_path_len = PathLen::new(32, 1).unwrap();
+    long.out_path = vec![7; 64];
+    mc.update_contact(&long, None).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
