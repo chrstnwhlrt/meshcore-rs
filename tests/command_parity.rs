@@ -203,12 +203,12 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
         )],
         &[],
     ),
-    // Min deltas go out in the layout the sensor reads them with: humidity in
-    // 2 bytes of 0.1 % (pycayennelpp: 1 byte of 0.5 %), load in the 1 byte of
-    // a type the firmware does not know (pycayennelpp: 3 bytes), the value
-    // rounded to the type's step (meshcore_py cuts off the rest of a float
-    // multiplication: 0.29 V gives 28 steps). A value outside the type's range
-    // and a type of three values other than GPS, which the sensor reads as
+    // Min deltas go out in the layout sensors and repeaters read them with:
+    // humidity in 2 bytes of 0.1 % (pycayennelpp: 1 byte of 0.5 %), load in
+    // the 1 byte of a type the firmware does not know (pycayennelpp: 3 bytes),
+    // the value rounded to the type's step (meshcore_py cuts off the rest of a
+    // float multiplication: 0.29 V gives 28 steps). A value outside the type's
+    // range and a type of three values other than GPS, which the node reads as
     // one, are refused.
     (
         "subscribe_deltas_humidity",
@@ -505,7 +505,7 @@ const RAISED: &[(&str, &str)] = &[
     // the path reset for a key prefix no contact has
     ("retry_unknown_prefix", "ValueError"),
     // min deltas below 0 for a type without a sign, not a number, or more
-    // than the 14 bytes the sensor keeps
+    // than the 14 bytes the node keeps
     ("subscribe_deltas_below_zero", "ValueError"),
     ("subscribe_deltas_not_a_number", "ValueError"),
     ("subscribe_deltas_too_long", "ValueError"),

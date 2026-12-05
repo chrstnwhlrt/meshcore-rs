@@ -7,7 +7,9 @@ pub struct CoreStats {
     pub battery_mv: u16,
     /// Uptime in seconds.
     pub uptime_secs: u32,
-    /// Error flags.
+    /// Error flags: bit 0 no free packet buffer, bit 1 the channel stayed busy
+    /// too long to send, bit 2 the radio was out of receive mode for more than
+    /// 8 s (see [`StatusResponse::full_evts`]).
     pub errors: u16,
     /// Packets waiting to be sent.
     pub queue_len: u8,

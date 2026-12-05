@@ -467,7 +467,8 @@ meshcore_py leaves a gap:
   a refused login; meshcore_py waits for a successful login only and runs into
   its timeout. (Repeaters, room servers and sensors with firmware 1.18 and 1.19
   do not answer a wrong password, which ends in `Error::Timeout`; a room server
-  set to allow read-only access logs the client in read-only instead.)
+  set to allow read-only access logs the client in with the guest role
+  instead, which lets it read but not post.)
 - `import_private_key` returns `Error::Disabled` as soon as the firmware
   answers that importing keys is disabled; meshcore_py waits for `OK` or an
   error only and runs into its timeout.

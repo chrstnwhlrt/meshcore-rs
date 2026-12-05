@@ -128,7 +128,10 @@ pub enum Error {
     Protocol(String),
     /// An argument was rejected before anything was sent (data too long to
     /// sign only after [`MeshCore::sign_start`](crate::MeshCore::sign_start),
-    /// whose answer gives the limit).
+    /// whose answer gives the limit, and a path its length byte cannot
+    /// describe only after
+    /// [`MeshCore::change_contact_path`](crate::MeshCore::change_contact_path)
+    /// asked the device for its hash mode).
     InvalidArgument(String),
 }
 

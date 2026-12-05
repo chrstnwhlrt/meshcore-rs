@@ -543,9 +543,9 @@ impl MeshCore {
     /// reports a refused login; repeaters, room servers and sensors (firmware
     /// 1.18 and 1.19) do not answer a wrong password, which ends in
     /// [`Error::Timeout`] (a room server set to allow read-only access logs
-    /// the client in read-only instead). The device takes the node's next
-    /// answer for the login's, so a late one to an earlier request can pass
-    /// for it.
+    /// the client in with the guest role instead, which lets it read but not
+    /// post). The device takes the node's next answer for the login's, so a
+    /// late one to an earlier request can pass for it.
     pub async fn send_login_sync(
         &self,
         dst: &PublicKey,

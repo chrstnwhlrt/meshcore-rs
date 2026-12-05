@@ -3445,7 +3445,7 @@ async fn a_subscription_answer_cut_short_is_an_error() {
 
 #[tokio::test(start_paused = true)]
 async fn a_subscription_takes_3_to_14_bytes_of_deltas() {
-    // as many as the sensor keeps
+    // as many as the node keeps
     let (mc, device) = client(Options::default(), |_| vec![]);
     mc.connect().await.unwrap();
     let mut events = mc.subscribe();

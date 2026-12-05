@@ -6,13 +6,17 @@ use crate::protocol::path::PathLen;
 /// A successful login to a repeater, room server or sensor (`PUSH_CODE_LOGIN_SUCCESS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoginSuccess {
-    /// The permissions byte (bit 0: admin; a room server sends 2 for read-only).
+    /// The permissions byte (bit 0: admin; a room server sends 2 for a client
+    /// with the guest role, which lets it read but not post).
     pub permissions: Option<u8>,
     /// The server's 6-byte key prefix.
     pub pubkey_prefix: Option<[u8; 6]>,
     /// The server's clock (firmware 1.7 and later).
     pub server_timestamp: Option<u32>,
-    /// The ACL permissions (firmware 1.7.3 and later).
+    /// The ACL permissions (firmware 1.7.3 and later): the role in the low 2
+    /// bits (0 guest, 1 read-only, 2 read-write, 3 admin). From firmware 1.19
+    /// on repeaters and sensors give the read-only role to their read-only
+    /// password.
     pub acl_permissions: Option<u8>,
     /// The server's firmware level (firmware 1.9 and later).
     pub fw_ver_level: Option<u8>,
@@ -116,7 +120,8 @@ pub struct MmaResponse {
 pub struct AclEntry {
     /// The client's 6-byte key prefix.
     pub key: [u8; 6],
-    /// The client's permissions.
+    /// The client's permissions, the role in the low 2 bits (as in
+    /// [`LoginSuccess::acl_permissions`]).
     pub perm: u8,
 }
 
