@@ -247,8 +247,9 @@ impl MeshCore {
     /// the base readings: 2 for every contact, 1 for those whose flags have
     /// bit 1 set (see [`change_contact_flags`](Self::change_contact_flags)).
     /// With the default 0 the request runs into its timeout. Repeaters, room
-    /// servers and sensors answer the clients they hold (after a login); the
-    /// guests of a repeater or room server get the base readings only.
+    /// servers and sensors answer the clients they hold (after a login); their
+    /// guests get the base readings only, and a sensor (firmware 1.19) gives
+    /// no location to a client logged in with its read-only password.
     pub async fn req_telemetry_sync(
         &self,
         dst: &PublicKey,
@@ -267,7 +268,9 @@ impl MeshCore {
         .await
     }
 
-    /// A sensor's min/max/average series between `start` and `end` seconds ago.
+    /// A sensor's min/max/average series between `start` and `end` seconds
+    /// ago (needs a login with read access: the sensor does not answer a
+    /// guest).
     pub async fn req_mma_sync(
         &self,
         dst: &PublicKey,
@@ -528,7 +531,7 @@ impl MeshCore {
     }
 
     /// Sends a subscription with min deltas already encoded; `bind` lets the
-    /// sensor's answer bind the push tag or unbind it.
+    /// node's answer bind the push tag or unbind it.
     async fn sensor_subscribe(
         &self,
         dst: &PublicKey,
@@ -575,8 +578,8 @@ impl MeshCore {
         })
     }
 
-    /// Ends a subscription to a sensor's telemetry pushes. Once this returns,
-    /// answered or not, the sensor's pushes come as [`Event::BinaryResponse`]
+    /// Ends a subscription to a node's telemetry pushes. Once this returns,
+    /// answered or not, the node's pushes come as [`Event::BinaryResponse`]
     /// only, as in meshcore_py.
     pub async fn req_unsubscribe_sync(
         &self,

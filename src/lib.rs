@@ -42,7 +42,8 @@
 //!   pushes of sensors (and of repeaters from firmware 1.19 on) are matched to
 //!   their subscription by its push tag ([`MeshCore::telemetry_subscribe`]).
 //! - The client keeps the device's self info, a contact cache, contacts heard
-//!   but not added, and the channel secrets for decoding the RX log.
+//!   but not added, and the channel secrets and known scopes for reading the
+//!   RX log.
 //! - It logs through the `log` crate with the target `meshcore`; where
 //!   meshcore_py logs the same case at info level or above, the message has
 //!   its wording (a command without a link and input refused before sending

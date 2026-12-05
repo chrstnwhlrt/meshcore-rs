@@ -5057,7 +5057,7 @@ fn in_scope(flood: &[u8], key: [u8; 16]) -> Vec<u8> {
     mac.update(&[(flood[0] >> 2) & 0x0f]);
     mac.update(&flood[2 + path_bytes..]);
     let code = mac.finalize().into_bytes();
-    // the firmware sends 00 00 and ff ff otherwise; not needed here
+    // the firmware sends 01 00 and fe ff in place of these; not needed here
     assert!(code[..2] != [0, 0] && code[..2] != [0xff, 0xff]);
     let mut packet = vec![flood[0] & !3, code[0], code[1], 0, 0];
     packet.extend_from_slice(&flood[1..]);
@@ -5155,6 +5155,25 @@ async fn channel_messages_get_the_scope_their_packet_was_flooded_in() {
     assert_eq!(info.transport_code, None);
     assert_eq!(info.scope_matches, Vec::<String>::new());
     assert_eq!(message.scope(), None);
+
+    // another device answering APP_START: the client forgets the channels,
+    // not the known scopes
+    let mut info = self_info_frame("Other");
+    info[4..36].fill(0x24);
+    device.push(info).await;
+    let mut log = vec![0x88, 26, (-80i8).cast_unsigned()];
+    log.extend(in_scope(&group_packet(secret, 7, "x", &[]), north));
+    device.push(log).await;
+    let packet = loop {
+        if let Event::RxLog(rx) = events.recv().await.unwrap() {
+            break rx.packet.unwrap();
+        }
+    };
+    let meshcore::PacketContent::GroupText(group) = &packet.content else {
+        panic!()
+    };
+    assert_eq!(group.chan_name, None);
+    assert_eq!(packet.scope.as_deref(), Some("#north"));
 }
 
 #[tokio::test(start_paused = true)]

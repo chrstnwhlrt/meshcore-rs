@@ -18,18 +18,18 @@ and keeps its command names, event types and payload fields.
 ## Status
 
 The library follows meshcore_py 2.3.23 and the companion protocol of firmware
-1.19.0, including paths with 2 and 3 byte hashes per hop. The parser covers every
-response and push code that firmware sends. A parity test runs the same 85 device
-frames through meshcore_py and through this library, with channel log decryption
-on, a binary request of each kind waiting for its answer, a sensor's push tag
-bound and four scopes known, and compares the JSON of the resulting events; they
-match except for the deliberate fixes listed below. A second one runs 204 cases of commands through
-both, against stand-ins for a device that answer alike (refusing or leaving
-unanswered the same commands where a case says so), and compares the frames
-they write. In 133 cases they write the same frames byte for byte, the random
-nonce of a neighbours request aside (ten of these write none: meshcore_py
-raises an error, this library refuses the input). The other 71 show the
-differences listed below.
+1.19.0, including paths with 2 and 3 byte hashes per hop. The parser covers
+every response and push code that firmware sends. A parity test runs the same 85
+device frames through meshcore_py and through this library, with channel log
+decryption on, a binary request of each kind waiting for its answer, a sensor's
+push tag bound and four scopes known, and compares the JSON of the resulting
+events; they match except for the deliberate fixes listed below. A second one
+runs 204 cases of commands through both, against stand-ins for a device that
+answer alike (refusing or leaving unanswered the same commands where a case says
+so), and compares the frames they write. In 133 cases they write the same frames
+byte for byte, the random nonce of a neighbours request aside (ten of these
+write none: meshcore_py raises an error, this library refuses the input). The
+other 71 show the differences listed below.
 The size checks assume frames of 176 bytes, which the firmware takes from 1.16
 on; before, it took 172, so there a private message holds at most 159 bytes
 (see `MAX_TEXT_LENGTH`).
@@ -111,14 +111,15 @@ at once. On boards with the usual ESP32 auto-reset circuit, such as the LilyGO
 T-LoRa V2.1-1.6, a try with DTR off holds the chip in reset while RTS is on, and
 Linux turns both lines on when it opens a port. That try gets no answer, and the
 board starts again when the port closes, without the messages waiting in its
-queue. If it has no real-time clock, its time is lost with firmware before 1.18
-and goes on from where it stopped with 1.18. The try with DTR set changes nothing
-on Linux, where DTR is on already; meshcore_py's tries have the same effects.
-`connect` on `MeshCore::new(SerialTransport::new(config), options)` tries once,
-with the lines as configured. `SerialConfig` sets the baud rate (115200), DTR and
-RTS (left alone by default), the wait after opening (`settle_delay`, 300 ms, for
-boards that reset on open) and how long old bytes are read and dropped
-(`drain_duration`, 500 ms). `list_ports()` lists the serial ports of the system.
+queue. If it has no real-time clock, firmware before 1.18 loses its time, and
+from 1.18 on it goes on from where it stopped. The try with DTR set changes
+nothing on Linux, where DTR is on already; meshcore_py's tries have the same
+effects. `connect` on `MeshCore::new(SerialTransport::new(config), options)`
+tries once, with the lines as configured. `SerialConfig` sets the baud rate
+(115200), DTR and RTS (left alone by default), the wait after opening
+(`settle_delay`, 300 ms, for boards that reset on open) and how long old bytes
+are read and dropped (`drain_duration`, 500 ms). `list_ports()` lists the serial
+ports of the system.
 
 `MeshCore::create_tcp` connects to a WiFi or Ethernet companion. The firmware
 listens on port 5000 unless built otherwise and serves one TCP client: a new
@@ -150,9 +151,11 @@ take one for its own.
 
 `MeshCore::create_ble` (feature `ble`) finds a companion by its address, by a
 part of its name (it advertises as `MeshCore-<node name>`) or as the first one
-in range, as meshcore_py does. A reconnect or a later `connect` goes to the
-device found first, by its address. A companion advertises only while no other
-app (such as the phone app) is connected to it over BLE.
+in range, as meshcore_py does. A companion given a BLE name of its own (firmware
+1.19, CLI `set ble.name`) advertises that name alone, so this library, like
+meshcore_py, finds it by its address only. A reconnect or a later `connect` goes
+to the device found first, by its address. A companion advertises only while no
+other app (such as the phone app) is connected to it over BLE.
 
 ```rust ignore
 use meshcore::{BleConfig, MeshCore, Options};
@@ -333,11 +336,12 @@ The client keeps what meshcore_py keeps:
   `add_known_scope`, `clear_known_scopes`): an RX log packet with transport
   codes, as a flood in a scope carries them, gets the known scopes whose code
   matches (`scope_matches`) and its `scope` when exactly one matched, and so
-  does a channel message matched to its packet in the log (`ChannelRxInfo`,
-  `Event::scope()`).
+  does a channel message matched to its packet in the log, with decryption on
+  (`ChannelRxInfo`, `Event::scope()`).
 
-It forgets all that when another device answers `APP_START` (one with another
-public key, unless the client imported it) and after a factory reset.
+It forgets all that but the known scopes when another device answers
+`APP_START` (one with another public key, unless the client imported it) and
+after a factory reset.
 
 A command whose link drops fails at once with `Error::ConnectionLost`. As in
 meshcore_py, a write that fails takes the link down too. Without automatic
@@ -632,8 +636,11 @@ meshcore_py leaves a gap:
 - `add_contact`, `update_contact`, `change_contact_path` and
   `change_contact_flags` refuse a public key of 32 zero bytes before sending.
   Firmware 1.19 skips such a contact when it looks contacts up, so every
-  update would add it anew until the table is full, while removing it or
-  sending to it fails and the list shows every copy. meshcore_py sends it.
+  update would add it anew (to a full table only in place of the oldest
+  contact, with `autoadd_flags::OVERWRITE_OLDEST` set), while removing it or
+  sending to it fails and the list shows every copy. Before 1.19 the device
+  wrote it into one of its slots for anonymous requests while one was unused,
+  and no list shows those. meshcore_py sends it.
 - `req_subscribe_sync` and `telemetry_subscribe` encode min deltas given as
   readings (`MinDelta`) in the layout sensors and repeaters read them with, the
   firmware's `LPPData` table: humidity in 2 bytes of 0.1 % and a type that
@@ -653,12 +660,12 @@ meshcore_py leaves a gap:
   meshcore_py does so once its call has the answer, so its reader may still
   take a push right behind a refusal as `pushed_telemetry`.
 - `send_raw_data` takes a hash mode, as `send_channel_data` does, and puts
-  hop count and mode into the path's length byte, which is how firmware 1.18
-  reads it. meshcore_py's `send_raw_data` takes no hash mode and sends the
-  path's length in bytes, as the firmware read it before 1.18. Both are the
-  same for 1-byte hashes. Firmware 1.18 reads a path of 2- or 3-byte hashes
-  from meshcore_py as one hop per byte, and firmware before 1.18 sends raw
-  data along 1-byte hashes only.
+  hop count and mode into the path's length byte, which is how the firmware
+  reads it from 1.18 on. meshcore_py's `send_raw_data` takes no hash mode and
+  sends the path's length in bytes, as the firmware read it before 1.18. Both
+  are the same for 1-byte hashes. From 1.18 on the firmware reads a path of 2-
+  or 3-byte hashes from meshcore_py as one hop per byte, and firmware before
+  1.18 sends raw data along 1-byte hashes only.
 - `connect` takes the link down again when the device does not answer
   `APP_START`, and returns the error; meshcore_py's `connect` returns `None`
   and leaves the link up (its `create_*` functions take it down). Automatic

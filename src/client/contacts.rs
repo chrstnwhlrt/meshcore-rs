@@ -62,7 +62,9 @@ fn key_frame(command: CommandType, key: &PublicKey) -> Vec<u8> {
 /// Refuses a contact whose key or name the device would not take as given.
 fn check_key_and_name(contact: &Contact) -> Result<()> {
     // Firmware 1.19 skips such a key when it looks contacts up: each update
-    // would add the contact anew, and it could not be removed.
+    // would add the contact anew, and it could not be removed. Before, the
+    // update went into an unused slot for anonymous requests (all-zero keys),
+    // which no list shows.
     if contact.public_key.as_bytes() == &[0; 32] {
         return Err(Error::invalid(
             "a public key of 32 zero bytes, which firmware 1.19 cannot look up",
@@ -121,9 +123,8 @@ pub(crate) fn update_contact_frame(contact: &Contact, lastmod: Option<u32>) -> R
 /// A contact as the device holds it after [`update_contact_frame`], in the
 /// form it hands contacts back: it keeps the name field as written (from
 /// firmware 1.19 on with a NUL in its last byte) and returns it up to the
-/// first NUL, at most 31 bytes, then NULs. Without
-/// `lastmod` the device stamps the record with its clock, which is not known
-/// here.
+/// first NUL, at most 31 bytes, then NULs. Without `lastmod` the device
+/// stamps the record with its clock, which is not known here.
 fn as_stored(contact: &Contact, lastmod: Option<u32>) -> Contact {
     let mut stored = contact.clone();
     let field = contact.name_field();
@@ -260,8 +261,11 @@ impl MeshCore {
     /// is later than the list's `since`, so it would leave the contact out of
     /// every list, a full one too, and the cache would lose it again. That
     /// includes `Some(c.lastmod)` for a contact from
-    /// [`Contact::new`](crate::Contact::new). A new contact without a type
-    /// ([`ContactType::None`](crate::ContactType::None)) the device keeps
+    /// [`Contact::new`](crate::Contact::new). A public key of 32 zero bytes is
+    /// refused too: firmware before 1.19 writes such a contact into one of its
+    /// slots for anonymous requests while one is unused, which its lists leave
+    /// out, and from 1.19 on each update adds it anew. A new contact without a
+    /// type ([`ContactType::None`](crate::ContactType::None)) the device keeps
     /// only for a while (firmware 1.16 and later) and leaves out of its lists,
     /// so it stays out of the cache too.
     pub async fn update_contact(&self, contact: &Contact, lastmod: Option<u32>) -> Result<()> {

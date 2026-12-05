@@ -6,7 +6,7 @@ use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::client::FloodScope;
+use crate::client::{FloodScope, hashtag};
 use crate::error::{Error, Result};
 use crate::protocol::bytes::{ByteReader, lossy_ignore};
 use crate::types::contact::PublicKey;
@@ -68,11 +68,7 @@ pub(crate) fn known_scope(name: &str, key: Option<[u8; 16]>) -> Result<(String, 
             "{name:?} is not a usable scope name"
         )));
     }
-    let name = if name.starts_with('#') {
-        name.to_string()
-    } else {
-        format!("#{name}")
-    };
+    let name = hashtag(name);
     let key = key.unwrap_or_else(|| FloodScope::key_for_name(&name));
     Ok((name, key))
 }

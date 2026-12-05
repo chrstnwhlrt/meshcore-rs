@@ -106,11 +106,13 @@ const SESSION_LINGER: Duration = Duration::from_secs(3);
 pub struct BleConfig {
     /// The device: its address (`AA:BB:CC:DD:EE:FF`), a part of its name, or
     /// `None` for the first MeshCore device in range. As in meshcore_py, text
-    /// with a `:` is taken for an address. Once the transport found a device,
-    /// its later links (a reconnect, another `connect`) go to that device's
-    /// address. meshcore_py searches again once a link went down, so with a
-    /// part of a name or none it can reach another device than the one it
-    /// lost.
+    /// with a `:` is taken for an address, and only names that start with
+    /// `MeshCore` count: a companion given a BLE name of its own (firmware
+    /// 1.19, CLI `set ble.name`) is found by its address only. Once the
+    /// transport found a device, its later links (a reconnect, another
+    /// `connect`) go to that device's address. meshcore_py searches again once
+    /// a link went down, so with a part of a name or none it can reach another
+    /// device than the one it lost.
     pub address: Option<String>,
     /// The PIN to pair with (six digits at most) when the device is not paired
     /// yet, or has forgotten the pairing (shown on the device's display, or
@@ -301,8 +303,10 @@ async fn discover(
     Ok(None)
 }
 
-/// Scans for MeshCore devices in range for `timeout`. A device this computer
-/// is connected to is listed without RSSI.
+/// Scans for MeshCore devices in range for `timeout`: those whose name starts
+/// with `MeshCore`, as meshcore_py finds them (not a companion given a BLE
+/// name of its own, firmware 1.19). A device this computer is connected to is
+/// listed without RSSI.
 ///
 /// # Errors
 ///
@@ -1049,6 +1053,9 @@ mod tests {
         let part = Target::Name(Some("burg".into()));
         assert!(part.matches(any, Some("MeshCore-Hamburg")));
         assert!(!part.matches(any, Some("MeshCore-Berlin")));
+        // a companion given a BLE name of its own (firmware 1.19), found by
+        // its address only
+        assert!(!part.matches(any, Some("Hamburg")));
         // An address matches whatever the name.
         assert!(Target::Address(any).matches(any, None));
         assert!(!Target::Address(any).matches(address("00:00:00:00:00:02"), Some("MeshCore-x")));

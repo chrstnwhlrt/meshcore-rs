@@ -70,7 +70,8 @@ const DROPPED_ATTEMPT: u8 = 255;
 pub struct RetryOptions {
     /// The message timestamp; the same on every attempt (default: now).
     pub timestamp: Option<u32>,
-    /// Attempts in all.
+    /// Attempts in all, at most 255 (see
+    /// [`MeshCore::send_msg_with_retry`]).
     pub max_attempts: u32,
     /// Attempts once the message is flooded.
     pub max_flood_attempts: u32,
@@ -129,7 +130,8 @@ impl FloodScope {
     }
 }
 
-fn hashtag(name: &str) -> String {
+/// A scope name in its `#name` form.
+pub(crate) fn hashtag(name: &str) -> String {
     if name.starts_with('#') {
         name.to_string()
     } else {
@@ -601,8 +603,8 @@ impl MeshCore {
     }
 
     /// Starts a path discovery; the answer arrives as [`Event::PathResponse`].
-    /// Firmware 1.18 floods it as a telemetry request for the base readings,
-    /// so a node answers it only where it would answer
+    /// From firmware 1.18 on the device floods it as a telemetry request for
+    /// the base readings, so a node answers it only where it would answer
     /// [`req_telemetry_sync`](Self::req_telemetry_sync): a companion whose
     /// telemetry is denied (its default) does not. Like meshcore_py, it logs
     /// a hint to use [`send_path_discovery_sync`](Self::send_path_discovery_sync).
@@ -688,9 +690,9 @@ impl MeshCore {
     /// Sends raw data (at least 4 bytes) direct along a path (empty: zero-hop),
     /// which takes whole hops as in
     /// [`change_contact_path`](Self::change_contact_path). The path's length
-    /// byte holds hop count and hash mode, as firmware 1.18 reads it; before,
-    /// the firmware read it as the length in bytes, so there only hash mode 0
-    /// sends along the right path.
+    /// byte holds hop count and hash mode, as the firmware reads it from 1.18
+    /// on; before, it read it as the length in bytes, so there only hash mode
+    /// 0 sends along the right path.
     pub async fn send_raw_data(&self, payload: &[u8], path: &[u8], hash_mode: u8) -> Result<()> {
         if payload.len() < 4 {
             return Err(Error::invalid("raw data needs at least 4 bytes"));

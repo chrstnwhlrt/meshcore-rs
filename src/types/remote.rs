@@ -65,15 +65,15 @@ pub struct PushedTelemetry {
 /// A raw answer to a binary or anonymous request (`PUSH_CODE_BINARY_RESPONSE`).
 ///
 /// From firmware 1.18 on, every answer the device cannot match comes this way
-/// too: a sensor's telemetry pushes, with the subscription's push tag (for a
-/// subscription made with
+/// too: telemetry pushes, with the subscription's push tag (for a subscription
+/// made with
 /// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe)
 /// also as [`PushedTelemetry`]), and an answer to a request the next has
 /// replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryResponse {
     /// The tag: the `expected_ack` of the request's [`SentInfo`](crate::SentInfo),
-    /// or for a sensor's push its subscription's push tag, as
+    /// or for a telemetry push its subscription's push tag, as
     /// `u32::from_le_bytes(push_tag)`.
     pub tag: u32,
     /// The answer after the tag, with the zeros that fill the cipher's last

@@ -16,6 +16,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
 pub use binary::RequestOptions;
+pub(crate) use messaging::hashtag;
 pub use messaging::{
     FloodScope, MAX_CHANNEL_DATA_LENGTH, MAX_TEXT_LENGTH, RetryOptions, TraceRequest,
     parse_trace_path,
@@ -455,8 +456,8 @@ impl MeshCore {
     /// is on, and Linux turns both lines on when it opens a port. That try
     /// gets no answer, and the board starts again when the port closes,
     /// without the messages waiting in its queue. If it has no real-time
-    /// clock, its time is lost with firmware before 1.18 and goes on from
-    /// where it stopped with 1.18. The try with DTR set changes nothing on
+    /// clock, firmware before 1.18 loses its time, and from 1.18 on it goes on
+    /// from where it stopped. The try with DTR set changes nothing on
     /// Linux, where DTR is on already; meshcore_py's tries have the same
     /// effects. [`connect`](Self::connect) on a client made with
     /// [`new`](Self::new) from a [`SerialTransport`](crate::SerialTransport)

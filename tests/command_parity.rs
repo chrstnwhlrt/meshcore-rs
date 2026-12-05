@@ -93,8 +93,8 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
         )],
         &[],
     ),
-    // Raw data has hop count and hash mode in its length byte, as firmware 1.18
-    // reads it.
+    // Raw data has hop count and hash mode in its length byte, as the firmware
+    // reads it from 1.18 on.
     (
         "raw_data_two_byte_hashes",
         &["1904a1a2b1b201020304"],
