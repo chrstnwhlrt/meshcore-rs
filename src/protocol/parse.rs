@@ -551,7 +551,7 @@ pub(crate) fn telemetry_push(data: &[u8]) -> Result<([u8; 6], Telemetry)> {
     Ok((prefix, Telemetry::parse(r.rest())))
 }
 
-/// A sensor's telemetry push after its tag: the sensor's clock, LPP readings.
+/// A telemetry push after its tag: the node's clock, LPP readings.
 pub(crate) fn pushed_telemetry(
     data: &[u8],
     pubkey_prefix: [u8; 6],

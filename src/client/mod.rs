@@ -890,6 +890,62 @@ impl MeshCore {
         self.state().parser.decrypt_channels = decrypt;
     }
 
+    /// Replaces the scopes (regions) to recognise in received packets with
+    /// these names, `#` optional, each with the firmware's key for its name
+    /// (scopes with keys of their own come with
+    /// [`add_known_scope`](Self::add_known_scope)). A packet with transport
+    /// codes, as a flood in a scope carries them, gets the known scopes whose
+    /// code for it its transport codes begin with
+    /// ([`PacketInfo::scope_matches`](crate::PacketInfo::scope_matches)), and
+    /// its scope when exactly one matched
+    /// ([`PacketInfo::scope`](crate::PacketInfo::scope)). With channel log
+    /// decryption on, a channel message matched to its packet in the RX log
+    /// gets them too ([`ChannelRxInfo`](crate::ChannelRxInfo),
+    /// [`Event::scope`]); a private message does not. No scope is known at
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a name meshcore_py refuses: empty, `"0"`,
+    /// `"None"` or `"*"`. The known scopes then stay as they were, where
+    /// meshcore_py has dropped them and taken the names before it.
+    pub fn set_known_scopes<I>(&self, names: I) -> Result<()>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let scopes = names
+            .into_iter()
+            .map(|name| crate::packet::known_scope(name.as_ref(), None))
+            .collect::<Result<Vec<_>>>()?;
+        let mut state = self.state();
+        state.parser.clear_known_scopes();
+        for (name, key) in scopes {
+            state.parser.add_known_scope(name, key);
+        }
+        Ok(())
+    }
+
+    /// Adds a scope to recognise in received packets (see
+    /// [`set_known_scopes`](Self::set_known_scopes)): a name, `#` optional,
+    /// with this key or the firmware's key for the name. A known name gets the
+    /// new key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a name meshcore_py refuses: empty, `"0"`,
+    /// `"None"` or `"*"`.
+    pub fn add_known_scope(&self, name: &str, key: Option<[u8; 16]>) -> Result<()> {
+        let (name, key) = crate::packet::known_scope(name, key)?;
+        self.state().parser.add_known_scope(name, key);
+        Ok(())
+    }
+
+    /// Forgets all scopes to recognise in received packets.
+    pub fn clear_known_scopes(&self) {
+        self.state().parser.clear_known_scopes();
+    }
+
     /// Whether channel secrets read by [`get_channel`](Self::get_channel) or
     /// set by [`set_channel`](Self::set_channel) are kept to name and decrypt
     /// RX log packets (on by default). Turning it off drops the secrets held

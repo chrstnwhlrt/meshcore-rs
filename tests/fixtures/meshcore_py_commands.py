@@ -511,6 +511,11 @@ CASES = [
     ("custom_var_nul", False, lambda mc, c: c.set_custom_var("gps", "1\0")),
     ("default_flood_scope_nul", False, lambda mc, c: c.set_default_flood_scope("a\0b")),
     ("password_nul", False, lambda mc, c: c.send_login(KEY, "pa\0ss")),
+    # receivers with firmware 1.19 drop these, and it cannot find the contact
+    ("message_control_char", False, lambda mc, c: c.send_msg(KEY, "a\x1bb", T)),
+    ("message_attempt_255", False, lambda mc, c: c.send_msg(KEY, "hi", T, attempt=255)),
+    ("node_command_control_char", False, lambda mc, c: c.send_cmd(KEY, "v\x07r", T, dst_type=2)),
+    ("contact_zero_key", False, lambda mc, c: c.add_contact(dict(new_contact("Zero"), public_key="00" * 32))),
 ]
 
 

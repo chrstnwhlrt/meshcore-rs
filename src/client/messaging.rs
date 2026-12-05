@@ -46,6 +46,25 @@ fn check_text(text: &str, limit: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses the text of a private message or CLI command that the firmware
+/// would reject or cut short, or that receivers drop: from firmware 1.19 on
+/// they drop one with a control character other than tab and line breaks.
+fn check_direct_text(text: &str, limit: usize, what: &str) -> Result<()> {
+    check_text(text, limit, what)?;
+    let control = |c: &char| matches!(c, '\u{1}'..='\u{1f}') && !matches!(c, '\t' | '\n' | '\r');
+    if let Some(c) = text.chars().find(control) {
+        return Err(Error::invalid(format!(
+            "the {what} holds the control character {c:?}, which receivers with firmware 1.19 drop"
+        )));
+    }
+    Ok(())
+}
+
+/// The attempt number receivers with firmware 1.19 drop a message with: from
+/// the fifth attempt on the device puts the number in a byte after the text,
+/// where they take any value but this.
+const DROPPED_ATTEMPT: u8 = 255;
+
 /// Settings of [`MeshCore::send_msg_with_retry`] (defaults as meshcore_py).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryOptions {
@@ -240,6 +259,8 @@ impl MeshCore {
 
     /// Sends a private message of at most [`MAX_TEXT_LENGTH`] bytes (2 fewer
     /// from the fifth attempt on). The reply carries the ACK code to expect.
+    /// Receivers with firmware 1.19 drop a text with a control character
+    /// other than tab and line breaks, and the attempt 255; both are refused.
     pub async fn send_msg(
         &self,
         dst: impl Into<Destination>,
@@ -247,12 +268,17 @@ impl MeshCore {
         timestamp: Option<u32>,
         attempt: u8,
     ) -> Result<SentInfo> {
+        if attempt == DROPPED_ATTEMPT {
+            return Err(Error::invalid(
+                "attempt 255, which receivers with firmware 1.19 drop",
+            ));
+        }
         let limit = if attempt > 3 {
             MAX_TEXT_LENGTH - 2
         } else {
             MAX_TEXT_LENGTH
         };
-        check_text(text, limit, "message")?;
+        check_direct_text(text, limit, "message")?;
         let dst = dst.into();
         let mut frame = vec![
             CommandType::SendTxtMsg.code(),
@@ -272,7 +298,9 @@ impl MeshCore {
     /// contact's type is used; unknown is taken for a repeater. A command gets
     /// no ACK; the node's reply arrives as a private message
     /// ([`TextType::CliData`]). From firmware 1.12 on the device sends its own
-    /// time in place of `timestamp`.
+    /// time in place of `timestamp`. A command with a control character other
+    /// than tab and line breaks is refused, as nodes with firmware 1.19 drop
+    /// it.
     pub async fn send_cmd(
         &self,
         dst: impl Into<Destination>,
@@ -280,7 +308,7 @@ impl MeshCore {
         timestamp: Option<u32>,
         dst_type: Option<ContactType>,
     ) -> Result<SentInfo> {
-        check_text(command, MAX_TEXT_LENGTH, "command")?;
+        check_direct_text(command, MAX_TEXT_LENGTH, "command")?;
         let dst = dst.into();
         let dst_type = dst_type
             .or_else(|| dst.contact_type())
@@ -319,13 +347,22 @@ impl MeshCore {
     /// Returns the [`SentInfo`] of the attempt that was acknowledged, or
     /// `None` when none was, also when attempts could not be sent (their
     /// errors are logged). Fails only with [`Error::InvalidArgument`], for a
-    /// text the firmware would not take.
+    /// text the firmware would not take or receivers would drop (see
+    /// [`send_msg`](Self::send_msg)), or for more than 255 attempts: the
+    /// attempts are numbered from 0, and receivers with firmware 1.19 drop
+    /// the attempt 255.
     pub async fn send_msg_with_retry(
         &self,
         dst: impl Into<Destination>,
         text: &str,
         options: RetryOptions,
     ) -> Result<Option<SentInfo>> {
+        if options.max_attempts > u32::from(DROPPED_ATTEMPT) {
+            return Err(Error::invalid(format!(
+                "{} attempts, at most 255: receivers with firmware 1.19 drop the attempt 255",
+                options.max_attempts
+            )));
+        }
         // From the fifth attempt on the text has to be 2 bytes shorter: check
         // the strictest limit the attempts may reach before sending any.
         let limit = if options.max_attempts > 4 {
@@ -333,7 +370,7 @@ impl MeshCore {
         } else {
             MAX_TEXT_LENGTH
         };
-        check_text(text, limit, "message")?;
+        check_direct_text(text, limit, "message")?;
         let dst = dst.into();
         let timestamp = options.timestamp.unwrap_or_else(unix_now);
         // Subscribed before sending: the ACK can come right behind MSG_SENT.
@@ -502,10 +539,11 @@ impl MeshCore {
 
     /// Logs in and waits for the answer. [`Error::LoginFailed`] when the device
     /// reports a refused login; repeaters, room servers and sensors (firmware
-    /// 1.18) do not answer a wrong password, which ends in [`Error::Timeout`]
-    /// (a room server set to allow read-only access logs the client in
-    /// read-only instead). The device takes the node's next answer for the
-    /// login's, so a late one to an earlier request can pass for it.
+    /// 1.18 and 1.19) do not answer a wrong password, which ends in
+    /// [`Error::Timeout`] (a room server set to allow read-only access logs
+    /// the client in read-only instead). The device takes the node's next
+    /// answer for the login's, so a late one to an earlier request can pass
+    /// for it.
     pub async fn send_login_sync(
         &self,
         dst: &PublicKey,

@@ -121,7 +121,7 @@ pub enum Error {
     /// The device reported a refused login (a node that does not answer a wrong
     /// password ends in [`Error::Timeout`]).
     LoginFailed,
-    /// A reply, or a sensor's answer to a subscription, could not be read: it
+    /// A reply, or a node's answer to a subscription, could not be read: it
     /// was cut short (`invalid_frame_length`; an error reply without its code
     /// says so in words), or reports statistics of a type this library does
     /// not know (`unknown_stats_type`).

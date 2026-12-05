@@ -177,8 +177,18 @@ pub struct PacketInfo {
     pub payload_type: PayloadType,
     /// The payload version (top 2 bits of the header).
     pub payload_ver: u8,
-    /// The transport codes, for transport routes.
+    /// The transport codes, for transport routes (a flood in a scope has
+    /// them; the first two bytes are the scope's code for the packet).
     pub transport_code: Option<[u8; 4]>,
+    /// The known scopes
+    /// ([`MeshCore::set_known_scopes`](crate::MeshCore::set_known_scopes))
+    /// whose code for this packet its transport codes begin with, in the
+    /// order they became known; empty without transport codes.
+    pub scope_matches: Vec<String>,
+    /// The scope the packet was sent in: the one known scope that matched.
+    /// `None` when none or several matched (a 2-byte code can match more than
+    /// one), or without transport codes.
+    pub scope: Option<String>,
     /// The number of hops in the path.
     pub path_len: u8,
     /// Bytes per hop.

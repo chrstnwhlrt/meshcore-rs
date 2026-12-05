@@ -1,9 +1,9 @@
 """Builds device frames covering every packet type of the companion protocol
-(in the layouts of firmware v1.18, some cut short or with content the
+(in the layouts of firmware v1.19, some cut short or with content the
 firmware does not send) and prints them as hex, one per line. The
 parity test feeds them to the client and compares the events with what
 meshcore_py makes of the same frames (see meshcore_py_reader.py). It needs
-pycryptodome to encrypt a channel packet."""
+pycryptodome to encrypt channel packets."""
 import hashlib, hmac, struct, sys
 
 from Crypto.Cipher import AES
@@ -81,6 +81,39 @@ group = bytes([0x15, 0x02, 0xaa, 0xbb]) + hashlib.sha256(secret).digest()[:1] + 
 add(bytes([0x88, 0x18, 0xa6]) + group)
 add(bytes([8, 2, 2, 0]) + u32(1700000005) + b'dave: logged')
 add(bytes([17, 0x16, 0, 0, 2, 2, 0]) + u32(1700000005) + b'dave: logged')
+# Packets with transport codes, as a flood in a scope carries them. Both sides
+# know the scopes #north and #south by name, and #twin-a and #twin-b with the
+# same key of their own (see meshcore_py_reader.py and tests/parity.rs).
+def scope_key(name): return hashlib.sha256(name.encode()).digest()[:16]
+TWIN_KEY = bytes(range(16, 32))
+def scope_code(key, payload_type, payload):
+    code = hmac.new(key, bytes([payload_type]) + payload, hashlib.sha256).digest()[:2]
+    return {b'\0\0': b'\1\0', b'\xff\xff': b'\xfe\xff'}.get(code, code)
+def scoped(route, payload_type, code, path, payload):
+    return bytes([0x88, 0x18, 0xa6, (payload_type << 2) | route]) + code + b'\0\0' + bytes([len(path)]) + path + payload
+# a group text of #public flooded in #north, then delivered in both frame
+# versions: the messages get the transport code and scope it was logged with
+plain = u32(1700000010) + bytes([0]) + b'erin: scoped'
+crypted = AES.new(secret, AES.MODE_ECB).encrypt(plain.ljust(32, b'\0'))
+mac = hmac.new(secret, crypted, hashlib.sha256).digest()[:2]
+group = hashlib.sha256(secret).digest()[:1] + mac + crypted
+add(scoped(0, 5, scope_code(scope_key('#north'), 5, group), b'\xcc', group))
+add(bytes([8, 2, 1, 0]) + u32(1700000010) + b'erin: scoped')
+add(bytes([17, 0x16, 0, 0, 2, 1, 0]) + u32(1700000010) + b'erin: scoped')
+# a direct text in #south (the payload type counts for the code), one in a
+# scope neither side knows, and one in the key both twins share
+text = bytes([0x5f, 0x11]) + bytes(range(18))
+add(scoped(3, 2, scope_code(scope_key('#south'), 2, text), b'', text))
+add(scoped(3, 2, b'\x12\x34', b'', text))
+add(scoped(0, 2, scope_code(TWIN_KEY, 2, text), b'', text))
+# payloads whose HMAC for #north begins with 00 00 and ff ff: the firmware
+# sends 01 00 and fe ff instead, so the HMAC's own bytes match no scope
+for prefix in (b'\0\0', b'\xff\xff'):
+    n = 0
+    while hmac.new(scope_key('#north'), bytes([2]) + u32(n), hashlib.sha256).digest()[:2] != prefix:
+        n += 1
+    add(scoped(0, 2, scope_code(scope_key('#north'), 2, u32(n)), b'', u32(n)))
+    add(scoped(0, 2, prefix, b'', u32(n)))
 add(bytes([0x89, 0, 4, 1]) + u32(7) + u32(9) + bytes([0xaa, 0xab, 0xbb, 0xbc, 8, 0xfc, 12]))
 # a trace of no whole hops, as another node may build it
 add(bytes([0x89, 0, 5, 1]) + u32(8) + u32(9) + bytes([0xaa, 0xab, 0xbb, 0xbc, 0xcc, 8, 0xfc, 12]))

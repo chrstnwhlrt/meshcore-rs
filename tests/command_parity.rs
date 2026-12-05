@@ -416,6 +416,34 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
         &[],
     ),
     ("channel_message_nul", &["03000000f15365610062"], &[]),
+    // Receivers with firmware 1.19 drop a direct text with a control character
+    // other than tab and line breaks, and a message with the attempt 255.
+    (
+        "message_control_char",
+        &["02000000f15365111111111111611b62"],
+        &[],
+    ),
+    (
+        "message_attempt_255",
+        &["0200ff00f153651111111111116869"],
+        &[],
+    ),
+    (
+        "node_command_control_char",
+        &["02010000f15365111111111111760772"],
+        &[],
+    ),
+    // Firmware 1.19 cannot look up a contact whose key is all zeros.
+    (
+        "contact_zero_key",
+        &[concat!(
+            "0900000000000000000000000000000000000000000000000000000000000000000200ff",
+            "000000000000000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000000000000000000000000000000000000000005a65726f00000000",
+            "000000000000000000000000000000000000000000000000000000000000000000000000"
+        )],
+        &[],
+    ),
     ("cli_command_nul", &["4276650072"], &[]),
     ("name_nul", &["08610062"], &[]),
     (
@@ -1109,11 +1137,15 @@ async fn act(case: &str, mc: &MeshCore) {
         "empty_message" => drop(mc.send_msg(key, "", Some(T), 0).await),
         "message_too_long" => drop(mc.send_msg(key, &"x".repeat(161), Some(T), 0).await),
         "fifth_attempt_too_long" => drop(mc.send_msg(key, &"x".repeat(159), Some(T), 4).await),
-        "empty_node_command" | "node_command_too_long" | "node_command_nul" => {
+        "empty_node_command"
+        | "node_command_too_long"
+        | "node_command_nul"
+        | "node_command_control_char" => {
             let command = match case {
                 "empty_node_command" => String::new(),
                 "node_command_too_long" => "x".repeat(161),
-                _ => "v\0r".to_string(),
+                "node_command_nul" => "v\0r".to_string(),
+                _ => "v\u{7}r".to_string(),
             };
             let repeater = Some(ContactType::Repeater);
             drop(mc.send_cmd(key, &command, Some(T), repeater).await);
@@ -1140,6 +1172,12 @@ async fn act(case: &str, mc: &MeshCore) {
         "custom_var_nul" => drop(mc.set_custom_var("gps", "1\0").await),
         "default_flood_scope_nul" => drop(mc.set_default_flood_scope(Some("a\0b")).await),
         "password_nul" => drop(mc.send_login(&key, "pa\0ss").await),
+        "message_control_char" => drop(mc.send_msg(key, "a\u{1b}b", Some(T), 0).await),
+        "message_attempt_255" => drop(mc.send_msg(key, "hi", Some(T), 255).await),
+        "contact_zero_key" => {
+            let contact = Contact::new(PublicKey::new([0; 32]), ContactType::Repeater, "Zero");
+            drop(mc.add_contact(&contact).await);
+        }
         other => panic!("no calls for the case {other}"),
     }
 }

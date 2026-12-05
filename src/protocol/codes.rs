@@ -289,9 +289,10 @@ code_enum! {
         Neighbours = 0x06,
         /// Firmware version, name and owner of a repeater (firmware level 2 and later).
         OwnerInfo = 0x07,
-        /// Subscribe to a sensor's telemetry pushes.
+        /// Subscribe to the telemetry pushes of a sensor, or of a repeater
+        /// from firmware 1.19 on.
         TelemSubscribe = 0x08,
-        /// End a subscription to a sensor's telemetry pushes.
+        /// End a subscription to telemetry pushes.
         TelemUnsubscribe = 0x09,
     }
 }

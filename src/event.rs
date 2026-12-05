@@ -127,14 +127,15 @@ pub enum Event {
     TraceData(Box<TraceData>),
     /// Telemetry (`telemetry_response`).
     TelemetryResponse(Box<TelemetryResponse>),
-    /// A sensor's telemetry push, for a subscription made with
+    /// A telemetry push of a sensor (or of a repeater from firmware 1.19 on),
+    /// for a subscription made with
     /// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe)
     /// (`pushed_telemetry`). The push also comes as
     /// [`BinaryResponse`](Self::BinaryResponse), before this.
     PushedTelemetry(Box<PushedTelemetry>),
     /// A raw answer to a binary or anonymous request, and from firmware 1.18
-    /// on any other answer the device cannot match, as a sensor's telemetry
-    /// push (`binary_response`).
+    /// on any other answer the device cannot match, as a telemetry push
+    /// (`binary_response`).
     BinaryResponse(Box<BinaryResponse>),
     /// A min/max/average answer (`mma_response`).
     MmaResponse(Box<MmaResponse>),
@@ -408,10 +409,22 @@ impl Event {
         }
     }
 
+    /// The scope of a channel message whose packet the RX log matched to
+    /// exactly one known scope (meshcore_py's `scope` attribute; see
+    /// [`MeshCore::set_known_scopes`](crate::MeshCore::set_known_scopes)).
+    #[must_use]
+    pub fn scope(&self) -> Option<&str> {
+        match self {
+            Self::ChannelMessage(m) => m.rx_info.as_ref()?.scope.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The 6-byte key prefix of the node an event is about: meshcore_py's
-    /// `pubkey_prefix` attribute, and also for path discovery answers,
-    /// contacts, adverts, path updates and deleted contacts, whose events in
-    /// meshcore_py carry the key under another name.
+    /// `pubkey_prefix` attribute, and also for pushed telemetry and path
+    /// discovery answers (`pubkey_pre` in meshcore_py), contacts, adverts,
+    /// path updates and deleted contacts, whose events in meshcore_py carry
+    /// the key under other names.
     #[must_use]
     pub fn pubkey_prefix(&self) -> Option<[u8; 6]> {
         match self {

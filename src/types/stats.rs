@@ -79,7 +79,10 @@ pub struct StatusResponse {
     pub recv_flood: u32,
     /// Direct packets received.
     pub recv_direct: u32,
-    /// Error flags.
+    /// Error flags: bit 0 no free packet buffer, bit 1 the channel stayed
+    /// busy too long to send, bit 2 the radio was out of receive mode for more
+    /// than 8 s, and from firmware 1.19 on bit 8 a text the node refused (not
+    /// valid UTF-8, or control characters other than tab and line breaks).
     pub full_evts: u16,
     /// SNR of the last packet in dB.
     pub last_snr: f32,

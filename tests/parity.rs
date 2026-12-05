@@ -32,7 +32,7 @@ const DEVIATIONS: &[(&str, &str)] = &[
 /// cut short before the end of its clock, which meshcore_py reads with the
 /// bytes there are (the library logs it as unreadable).
 const NOT_DISPATCHED: &[&str] = &[
-    r#"{"type":"pushed_telemetry","payload":{"tag":"f00000a1","timestamp":513,"lpp":[],"pubkey_prefix":"111111111111"}}"#,
+    r#"{"type":"pushed_telemetry","payload":{"tag":"f00000a1","pubkey_pre":"111111111111","timestamp":513,"lpp":[]}}"#,
 ];
 
 #[test]
@@ -199,6 +199,10 @@ async fn events_serialize_like_meshcore_py() {
     mc.connect().await.unwrap();
     // as in meshcore_py_reader.py
     mc.set_decrypt_channel_logs(true);
+    mc.set_known_scopes(["#north", "south"]).unwrap();
+    let twin_key: [u8; 16] = std::array::from_fn(|i| 16 + u8::try_from(i).unwrap());
+    mc.add_known_scope("twin-a", Some(twin_key)).unwrap();
+    mc.add_known_scope("#twin-b", Some(twin_key)).unwrap();
     let key = PublicKey::new([0x11; 32]);
     let neighbours = [0, 255, 0, 0, 0, 4, 1, 2, 3, 4];
     for (kind, data) in [

@@ -29,18 +29,18 @@
 //!   sends one, and returns it typed. Device errors come back as
 //!   [`Error::Device`] with the firmware's [`ErrorCode`]. One command is in
 //!   flight at a time.
-//! - Input the firmware would refuse, cut short or read differently, such as
-//!   a text that is too long, empty or holds a NUL byte, or a setting out of
-//!   its range, is refused before sending with [`Error::InvalidArgument`]
-//!   where the client can tell without asking the device. The README lists
-//!   the cases meshcore_py sends.
+//! - Input the firmware would refuse, cut short or read differently, or that
+//!   receivers drop, such as a text that is too long, empty or holds a NUL
+//!   byte, or a setting out of its range, is refused before sending with
+//!   [`Error::InvalidArgument`] where the client can tell without asking the
+//!   device. The README lists the cases meshcore_py sends.
 //! - Every frame the device sends becomes an [`Event`] (an empty frame or a
 //!   push that cannot be read is only logged); [`MeshCore::subscribe`]
 //!   delivers them, [`MeshCore::wait_for`] waits for one.
 //! - Answers from remote nodes (status, telemetry, neighbours, ...) are matched
-//!   to their request by tag; the `*_sync` methods wait for them. A sensor's
-//!   pushes are matched to their subscription by its push tag
-//!   ([`MeshCore::telemetry_subscribe`]).
+//!   to their request by tag; the `*_sync` methods wait for them. Telemetry
+//!   pushes of sensors (and of repeaters from firmware 1.19 on) are matched to
+//!   their subscription by its push tag ([`MeshCore::telemetry_subscribe`]).
 //! - The client keeps the device's self info, a contact cache, contacts heard
 //!   but not added, and the channel secrets for decoding the RX log.
 //! - It logs through the `log` crate with the target `meshcore`; where

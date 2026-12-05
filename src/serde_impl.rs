@@ -234,6 +234,13 @@ impl Serialize for ChannelMessage {
             }
             m.serialize_entry("recv_time", &rx.recv_time)?;
             m.serialize_entry("attempt", &rx.attempt)?;
+            // null for a packet without transport codes, as meshcore_py
+            m.serialize_entry("transport_code", &rx.transport_code.map(hex))?;
+            m.serialize_entry("scope", &rx.scope)?;
+            m.serialize_entry(
+                "scope_matches",
+                &rx.transport_code.map(|_| &rx.scope_matches),
+            )?;
         }
         m.end()
     }
@@ -458,9 +465,9 @@ impl Serialize for PushedTelemetry {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(None)?;
         m.serialize_entry("tag", &tag_hex(self.tag))?;
+        m.serialize_entry("pubkey_pre", &hex(self.pubkey_prefix))?;
         m.serialize_entry("timestamp", &self.timestamp)?;
         m.serialize_entry("lpp", &self.telemetry)?;
-        m.serialize_entry("pubkey_prefix", &hex(self.pubkey_prefix))?;
         if !self.telemetry.undecoded.is_empty() {
             m.serialize_entry("lpp_undecoded", &hex(&self.telemetry.undecoded))?;
         }
@@ -631,6 +638,8 @@ fn serialize_packet<M: SerializeMap>(m: &mut M, packet: &PacketInfo) -> Result<(
     m.serialize_entry("payload_ver", &packet.payload_ver)?;
     if let Some(code) = packet.transport_code {
         m.serialize_entry("transport_code", &hex(code))?;
+        m.serialize_entry("scope_matches", &packet.scope_matches)?;
+        m.serialize_entry("scope", &packet.scope)?;
     }
     m.serialize_entry("path_len", &packet.path_len)?;
     m.serialize_entry("path_hash_size", &packet.path_hash_size)?;

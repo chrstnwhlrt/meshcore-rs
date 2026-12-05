@@ -110,6 +110,15 @@ pub struct ChannelRxInfo {
     pub recv_time: u64,
     /// The sender's attempt counter.
     pub attempt: u8,
+    /// The packet's transport codes, when it came by a transport route (a
+    /// flood in a scope).
+    pub transport_code: Option<[u8; 4]>,
+    /// The known scopes that matched the packet's transport code when it was
+    /// logged ([`PacketInfo::scope_matches`](crate::PacketInfo::scope_matches)).
+    pub scope_matches: Vec<String>,
+    /// The scope the packet was sent in, when exactly one known scope matched
+    /// ([`PacketInfo::scope`](crate::PacketInfo::scope)).
+    pub scope: Option<String>,
 }
 
 /// A binary group datagram (`RESP_CODE_CHANNEL_DATA_RECV`).

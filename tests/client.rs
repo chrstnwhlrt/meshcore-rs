@@ -4088,6 +4088,90 @@ async fn texts_longer_than_the_firmware_takes_are_refused() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_receivers_with_firmware_1_19_drop_is_refused() {
+    // a private text with a control character other than tab and line breaks,
+    // and the attempt 255 (from the fifth attempt on the number goes into a
+    // byte after the text, where 1.19 takes any value but 255)
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        2 => vec![sent_frame(false, 1, 1000), ack_frame(1)],
+        3 => vec![ok()],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let refused = |result: meshcore::Result<()>| matches!(result, Err(Error::InvalidArgument(_)));
+    for text in ["a\u{1}b", "\u{1b}[0m", "\u{7}", "x\u{1f}", "\u{b}\u{c}"] {
+        let sent = mc.send_msg(key(), text, None, 0).await;
+        assert!(refused(sent.map(drop)), "{text:?}");
+        let sent = mc.send_cmd(key(), text, None, None).await;
+        assert!(refused(sent.map(drop)), "{text:?}");
+        let retried = mc
+            .send_msg_with_retry(key(), text, RetryOptions::default())
+            .await;
+        assert!(refused(retried.map(drop)), "{text:?}");
+    }
+    let sent = mc.send_msg(key(), "hi", None, 255).await;
+    assert!(refused(sent.map(drop)));
+    // the attempts count from 0: the 256th would be the attempt 255
+    let attempts = |max_attempts| RetryOptions {
+        max_attempts,
+        ..RetryOptions::default()
+    };
+    let retried = mc.send_msg_with_retry(key(), "hi", attempts(256)).await;
+    assert!(refused(retried.map(drop)));
+    device.settle().await;
+    assert_eq!(device.commands_with(2).len(), 0);
+
+    // tab, line breaks, DEL and C1 controls go out, as do the attempt 254
+    // and 255 attempts; and channel messages, which 1.19 does not check
+    let taken = "a\tb\r\nc\u{7f}d\u{80}é";
+    mc.send_msg(key(), taken, None, 0).await.unwrap();
+    mc.send_cmd(key(), taken, None, None).await.unwrap();
+    let retried = mc.send_msg_with_retry(key(), taken, attempts(255)).await;
+    assert!(retried.unwrap().is_some());
+    mc.send_msg(key(), "hi", None, 254).await.unwrap();
+    mc.send_chan_msg(0, "a\u{1b}b", None).await.unwrap();
+    device.settle().await;
+    let sent = device.commands_with(2);
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent[..3]
+            .iter()
+            .all(|frame| frame.ends_with(taken.as_bytes()))
+    );
+    assert_eq!(sent[3][2], 254);
+    assert!(device.commands_with(3)[0].ends_with(b"a\x1bb"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_of_zero_bytes_is_refused_before_sending() {
+    // firmware 1.19 skips it when it looks contacts up: each update would add
+    // the contact anew, and it could not be removed
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        9 => vec![ok()],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let zero = Contact::new(PublicKey::new([0; 32]), ContactType::Repeater, "Zero");
+    let refused = |result: meshcore::Result<()>| matches!(result, Err(Error::InvalidArgument(_)));
+    assert!(refused(mc.add_contact(&zero).await));
+    assert!(refused(mc.update_contact(&zero, Some(5000)).await));
+    assert!(refused(mc.change_contact_flags(&zero, 1).await.map(drop)));
+    // refused before the device is asked for its hash mode
+    let changed = mc.change_contact_path(&zero, &[0xaa], None).await;
+    assert!(refused(changed.map(drop)));
+    device.settle().await;
+    // neither the contact nor the query for the hash mode went out
+    assert_eq!(device.commands_with(9).len(), 0);
+    assert_eq!(device.commands_with(22).len(), 0);
+    // a key with one byte that is not zero goes out
+    let mut key = [0; 32];
+    key[31] = 1;
+    let one = Contact::new(PublicKey::new(key), ContactType::Repeater, "One");
+    mc.add_contact(&one).await.unwrap();
+    assert_eq!(device.commands_with(9).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn inputs_right_at_the_limits_go_out() {
     // inputs right at the limits beyond which the client refuses them (most
     // in the test above, paths and signing in tests of their own): each goes
@@ -4959,6 +5043,118 @@ async fn rx_log_channel_messages_get_path_and_signal() {
     assert_eq!(padded.text, "alice: hi");
     assert_eq!(padded.txt_hash, message.txt_hash);
     assert_eq!(padded.rx_info, message.rx_info);
+}
+
+/// The flood packet flooded in the scope with this key instead: transport
+/// route, the scope's code for the packet, 2 reserved bytes.
+fn in_scope(flood: &[u8], key: [u8; 16]) -> Vec<u8> {
+    use aes::cipher::KeyInit;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let path_bytes = usize::from(flood[1] & 0x3f) * (usize::from(flood[1] >> 6) + 1);
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap();
+    mac.update(&[(flood[0] >> 2) & 0x0f]);
+    mac.update(&flood[2 + path_bytes..]);
+    let code = mac.finalize().into_bytes();
+    // the firmware sends 00 00 and ff ff otherwise; not needed here
+    assert!(code[..2] != [0, 0] && code[..2] != [0xff, 0xff]);
+    let mut packet = vec![flood[0] & !3, code[0], code[1], 0, 0];
+    packet.extend_from_slice(&flood[1..]);
+    packet
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_messages_get_the_scope_their_packet_was_flooded_in() {
+    let secret = meshcore::channel_secret_from_name("#public");
+    let (mc, device) = client(Options::default(), move |cmd| match cmd[0] {
+        31 => {
+            let mut f = vec![18, 0];
+            let mut name = [0u8; 32];
+            name[..7].copy_from_slice(b"#public");
+            f.extend(name);
+            f.extend(secret);
+            vec![f]
+        }
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    mc.set_decrypt_channel_logs(true);
+    mc.get_channel(0).await.unwrap();
+    let north = meshcore::FloodScope::key_for_name("#north");
+    let south = meshcore::FloodScope::key_for_name("#south");
+    mc.set_known_scopes(["#north", "south"]).unwrap();
+    let mut events = mc.subscribe();
+    // logs the packet of a message, then delivers the message; returns the
+    // events of both
+    let mut time = 1_700_000_000;
+    let mut receive = async |scope: Option<[u8; 16]>| {
+        time += 1;
+        let flood = group_packet(secret, time, "alice: hi", &[0xaa]);
+        let mut log = vec![0x88, 26, (-80i8).cast_unsigned()];
+        log.extend(scope.map_or_else(|| flood.clone(), |key| in_scope(&flood, key)));
+        device.push(log).await;
+        let mut msg = vec![17, 24, 0, 0, 0, 1, 0];
+        msg.extend(time.to_le_bytes());
+        msg.extend(b"alice: hi");
+        device.push(msg).await;
+        let rx = loop {
+            if let event @ Event::RxLog(_) = events.recv().await.unwrap() {
+                break event;
+            }
+        };
+        let message = loop {
+            if let event @ Event::ChannelMessage(_) = events.recv().await.unwrap() {
+                break event;
+            }
+        };
+        (rx, message)
+    };
+    let rx_info = |event: &Event| match event {
+        Event::ChannelMessage(m) => m.rx_info.clone().unwrap(),
+        _ => panic!("{event:?}"),
+    };
+
+    // flooded in #north: the log and the message name it
+    let (rx, message) = receive(Some(north)).await;
+    let Event::RxLog(log) = &rx else { panic!() };
+    let packet = log.packet.as_ref().unwrap();
+    assert_eq!(packet.scope.as_deref(), Some("#north"));
+    let info = rx_info(&message);
+    assert_eq!(info.transport_code, packet.transport_code);
+    assert_eq!(info.scope_matches, ["#north"]);
+    assert_eq!(info.scope.as_deref(), Some("#north"));
+    // the attribute is the message's, as in meshcore_py
+    assert_eq!(message.scope(), Some("#north"));
+    assert_eq!(rx.scope(), None);
+
+    // a name meshcore_py refuses leaves the known scopes as they were
+    let err = mc.set_known_scopes(["#east", "*"]).unwrap_err();
+    assert!(matches!(err, meshcore::Error::InvalidArgument(_)), "{err}");
+    let (_, message) = receive(Some(south)).await;
+    assert_eq!(message.scope(), Some("#south"));
+
+    // a second scope with #south's key: both match, neither is the scope
+    mc.add_known_scope("twin", Some(south)).unwrap();
+    let (_, message) = receive(Some(south)).await;
+    assert_eq!(rx_info(&message).scope_matches, ["#south", "#twin"]);
+    assert_eq!(message.scope(), None);
+
+    // no scope known: the transport code alone
+    mc.clear_known_scopes();
+    let (_, message) = receive(Some(north)).await;
+    let info = rx_info(&message);
+    assert!(info.transport_code.is_some());
+    assert_eq!(info.scope_matches, Vec::<String>::new());
+    assert_eq!(message.scope(), None);
+
+    // a flood without a scope has no transport code
+    mc.add_known_scope("#north", None).unwrap();
+    let (_, message) = receive(None).await;
+    let info = rx_info(&message);
+    assert_eq!(info.transport_code, None);
+    assert_eq!(info.scope_matches, Vec::<String>::new());
+    assert_eq!(message.scope(), None);
 }
 
 #[tokio::test(start_paused = true)]

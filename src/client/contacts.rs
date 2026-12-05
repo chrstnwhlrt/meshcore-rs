@@ -59,6 +59,22 @@ fn key_frame(command: CommandType, key: &PublicKey) -> Vec<u8> {
     frame
 }
 
+/// Refuses a contact whose key or name the device would not take as given.
+fn check_key_and_name(contact: &Contact) -> Result<()> {
+    // Firmware 1.19 skips such a key when it looks contacts up: each update
+    // would add the contact anew, and it could not be removed.
+    if contact.public_key.as_bytes() == &[0; 32] {
+        return Err(Error::invalid(
+            "a public key of 32 zero bytes, which firmware 1.19 cannot look up",
+        ));
+    }
+    // The device would keep the name up to the NUL.
+    if contact.name.contains('\0') {
+        return Err(Error::invalid("the contact name holds a NUL byte"));
+    }
+    Ok(())
+}
+
 /// The `CMD_ADD_UPDATE_CONTACT` frame for a contact.
 pub(crate) fn update_contact_frame(contact: &Contact, lastmod: Option<u32>) -> Result<Vec<u8>> {
     if contact.out_path.len() > MAX_PATH_SIZE {
@@ -76,10 +92,7 @@ pub(crate) fn update_contact_frame(contact: &Contact, lastmod: Option<u32>) -> R
             contact.out_path_len.byte_len()
         )));
     }
-    // The device would keep the name up to the NUL.
-    if contact.name.contains('\0') {
-        return Err(Error::invalid("the contact name holds a NUL byte"));
-    }
+    check_key_and_name(contact)?;
     // The device lists only contacts whose lastmod is later than the list's
     // since, so it would hold this one but leave it out of every list.
     if lastmod == Some(0) {
@@ -106,8 +119,9 @@ pub(crate) fn update_contact_frame(contact: &Contact, lastmod: Option<u32>) -> R
 }
 
 /// A contact as the device holds it after [`update_contact_frame`], in the
-/// form it hands contacts back: it keeps the name field as written and
-/// returns it up to the first NUL, at most 31 bytes, then NULs. Without
+/// form it hands contacts back: it keeps the name field as written (from
+/// firmware 1.19 on with a NUL in its last byte) and returns it up to the
+/// first NUL, at most 31 bytes, then NULs. Without
 /// `lastmod` the device stamps the record with its clock, which is not known
 /// here.
 fn as_stored(contact: &Contact, lastmod: Option<u32>) -> Contact {
@@ -275,6 +289,8 @@ impl MeshCore {
         path: &[u8],
         hash_mode: Option<u8>,
     ) -> Result<Contact> {
+        // before asking the device for its hash mode
+        check_key_and_name(contact)?;
         let hash_mode = match hash_mode {
             Some(mode) => mode,
             None => self.get_path_hash_mode().await?,

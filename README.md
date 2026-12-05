@@ -17,18 +17,18 @@ and keeps its command names, event types and payload fields.
 
 ## Status
 
-The library follows meshcore_py 2.3.22 and the companion protocol of firmware
-1.18.0, including paths with 2 and 3 byte hashes per hop. The parser covers every
-response and push code that firmware sends. A parity test runs the same 75 device
+The library follows meshcore_py 2.3.23 and the companion protocol of firmware
+1.19.0, including paths with 2 and 3 byte hashes per hop. The parser covers every
+response and push code that firmware sends. A parity test runs the same 85 device
 frames through meshcore_py and through this library, with channel log decryption
-on, a binary request of each kind waiting for its answer and a sensor's push tag
-bound, and compares the JSON of the resulting events; they match except for the
-deliberate fixes listed below. A second one runs 200 cases of commands through
+on, a binary request of each kind waiting for its answer, a sensor's push tag
+bound and four scopes known, and compares the JSON of the resulting events; they
+match except for the deliberate fixes listed below. A second one runs 204 cases of commands through
 both, against stand-ins for a device that answer alike (refusing or leaving
 unanswered the same commands where a case says so), and compares the frames
 they write. In 133 cases they write the same frames byte for byte, the random
 nonce of a neighbours request aside (ten of these write none: meshcore_py
-raises an error, this library refuses the input). The other 67 show the
+raises an error, this library refuses the input). The other 71 show the
 differences listed below.
 The size checks assume frames of 176 bytes, which the firmware takes from 1.16
 on; before, it took 172, so there a private message holds at most 159 bytes
@@ -54,7 +54,9 @@ telemetry. These BLE changes since
 v0.10.15 ran against the stand-in only: later links of a client given a name
 going to the device found first, a clone finding its device anew, and the
 notify sessions of v0.10.24 (refusing a device whose notifications another
-program kept, ending the session of a connect given up halfway).
+program kept, ending the session of a connect given up halfway). Firmware
+1.19.0 has not run on hardware with the library; what it changes was checked
+against its source.
 `examples/check.rs` runs such checks against any device (see Development).
 
 ## Installation
@@ -277,6 +279,11 @@ the other variants are not held back. With automatic reconnecting, a request
 goes on waiting when its link drops, and an answer the device sends after the
 reconnect still reaches it.
 
+Sensors (firmware 1.18 on) and repeaters (1.19 on) push their telemetry to a
+subscriber when a reading changes by more than the least change it asked for
+(`telemetry_subscribe`, `MinDelta`). A sensor from 1.19 on takes a GPS delta as
+the least distance moved; a repeater grants an hour at most.
+
 ```rust no_run
 use meshcore::{MeshCore, Options, RequestOptions, SerialConfig};
 
@@ -321,7 +328,13 @@ The client keeps what meshcore_py keeps:
 - contacts the device heard but did not add (`pending_contacts()`);
 - channel secrets (from `get_channel` and `set_channel`), so that
   `set_decrypt_channel_logs(true)` decrypts group packets in the RX log and
-  adds path and signal to received channel messages.
+  adds path and signal to received channel messages;
+- the scopes to recognise in received packets (`set_known_scopes`,
+  `add_known_scope`, `clear_known_scopes`): an RX log packet with transport
+  codes, as a flood in a scope carries them, gets the known scopes whose code
+  matches (`scope_matches`) and its `scope` when exactly one matched, and so
+  does a channel message matched to its packet in the log (`ChannelRxInfo`,
+  `Event::scope()`).
 
 It forgets all that when another device answers `APP_START` (one with another
 public key, unless the client imported it) and after a factory reset.
@@ -448,9 +461,9 @@ meshcore_py leaves a gap:
   next new one.
 - `send_login_sync` returns `Error::LoginFailed` as soon as the device reports
   a refused login; meshcore_py waits for a successful login only and runs into
-  its timeout. (Repeaters, room servers and sensors with firmware 1.18 do not
-  answer a wrong password, which ends in `Error::Timeout`; a room server set to
-  allow read-only access logs the client in read-only instead.)
+  its timeout. (Repeaters, room servers and sensors with firmware 1.18 and 1.19
+  do not answer a wrong password, which ends in `Error::Timeout`; a room server
+  set to allow read-only access logs the client in read-only instead.)
 - `import_private_key` returns `Error::Disabled` as soon as the firmware
   answers that importing keys is disabled; meshcore_py waits for `OK` or an
   error only and runs into its timeout.
@@ -506,6 +519,11 @@ meshcore_py leaves a gap:
 - An RX log packet that was logged before its channel was known, or while
   decryption was off, is decrypted when it comes again; meshcore_py takes
   over the empty entry it logged then.
+- `set_known_scopes` with a name meshcore_py refuses (empty, `0`, `None`,
+  `*`) leaves the known scopes as they were; meshcore_py has dropped them by
+  then and kept the names before the refused one. It takes names only; scopes
+  with keys of their own come with `add_known_scope`, where meshcore_py's
+  `set_known_scopes` also takes a dict of names and keys.
 - A channel message in a v3 frame loses the NUL bytes at either end of its
   text, as in the older frame, and its hash for the RX log is taken without
   them, as the log's own is; meshcore_py keeps them in v3 frames (the
@@ -533,7 +551,7 @@ meshcore_py leaves a gap:
   `req_subscribe_sync` and `telemetry_subscribe` with `invalid_frame_length`
   (the latter unbinds the push tag), where meshcore_py reads zeros for the
   missing bytes. A push of a subscription made with
-  `telemetry_subscribe` that ends within the 4 bytes of the sensor's clock
+  `telemetry_subscribe` that ends within the 4 bytes of the node's clock
   comes only as its raw `BinaryResponse`, where meshcore_py reads the clock
   from the bytes there are and reports no readings. `get_allowed_repeat_freq`
   leaves out a last frequency pair that is cut short, and a contact list whose
@@ -598,16 +616,29 @@ meshcore_py leaves a gap:
   hop count and hash mode into one byte unchecked, so more hops spill into the
   mode bits, and mode 4 and above raise an error. A contact path over 64 bytes
   goes out uncut and shifts the fields after it.
+- Input receivers with firmware 1.19 drop is refused before sending: a
+  private message or CLI command to a node with a control character other
+  than tab and line breaks, and a private message with the attempt 255 (from
+  the fifth attempt on the device puts the number into a byte after the text,
+  where 1.19 takes any other value), so also more than 255 attempts of
+  `send_msg_with_retry`, as they count from 0. No ACK or reply would come;
+  receivers up to 1.18 took such texts. Channel messages, which 1.19 does not
+  check, go out with any character but NUL. meshcore_py sends all of them.
 - `update_contact` refuses a `lastmod` of 0 before sending; without one
   (`None`) the device stamps the record with its clock. The firmware lists only
   contacts whose `lastmod` is later than the list's `since`, so it would hold
   the contact but leave it out of every list, a full one too, and the cache
   would lose it again with the next list read in full. meshcore_py sends the 0.
+- `add_contact`, `update_contact`, `change_contact_path` and
+  `change_contact_flags` refuse a public key of 32 zero bytes before sending.
+  Firmware 1.19 skips such a contact when it looks contacts up, so every
+  update would add it anew until the table is full, while removing it or
+  sending to it fails and the list shows every copy. meshcore_py sends it.
 - `req_subscribe_sync` and `telemetry_subscribe` encode min deltas given as
-  readings (`MinDelta`) in the layout the sensor reads them with, the
+  readings (`MinDelta`) in the layout sensors and repeaters read them with, the
   firmware's `LPPData` table: humidity in 2 bytes of 0.1 % and a type that
   table lacks, such as load, in 1 byte. meshcore_py encodes them with
-  pycayennelpp's table (humidity 1 byte of 0.5 %, load 3 bytes), so the sensor
+  pycayennelpp's table (humidity 1 byte of 0.5 %, load 3 bytes), so the node
   reads such a delta and those after it from the wrong bytes. The value is
   rounded to the type's step, halves to even as meshcore_py rounds a GPS
   distance, where for the other types it cuts off the rest of a float
@@ -615,9 +646,9 @@ meshcore_py leaves a gap:
   refused. meshcore_py raises an error for a negative value of a type without
   sign and for one its bytes cannot hold, but sends a signed value beyond its
   range wrapped around (4000 °C goes out as -2553.6 °C). A type of three
-  values other than GPS (colour, accelerometer, gyrometer), which the sensor
+  values other than GPS (colour, accelerometer, gyrometer), which the node
   reads as one number, is refused too; meshcore_py sends the three values.
-- `telemetry_subscribe` binds the push tag for the time the sensor grants, or
+- `telemetry_subscribe` binds the push tag for the time the node grants, or
   unbinds it on a refusal, when the answer is read, before any later frame.
   meshcore_py does so once its call has the answer, so its reader may still
   take a push right behind a refusal as `pushed_telemetry`.
@@ -679,10 +710,13 @@ meshcore_py leaves a gap:
   notify session another program kept from a link that dropped, where
   meshcore_py connects and gets each frame twice.
 - Over BLE, a device that is not paired needs the PIN, and one that forgot
-  its pairing (flashed anew) is paired again with it. meshcore_py leaves the
-  pairing to the desktop's agent (bleak gets no PIN from it) and does not pair
-  a device again that BlueZ holds as paired, so one that forgot its pairing
-  stays unusable until it is removed from BlueZ.
+  its pairing (flashed anew) is paired again with it. meshcore_py pairs with
+  the PIN through an agent of its own too (from 2.3.23 on, on Linux; before,
+  it left the pairing to the desktop's agent, which bleak gives no PIN), but
+  never pairs a device again that BlueZ holds as paired: one that forgot its
+  pairing stays unusable until it is removed from BlueZ, as meshcore_py's log
+  then suggests. Without a PIN it connects to an unpaired device and leaves
+  the pairing to the desktop's agent.
 - BLE works on Linux only (through BlueZ); meshcore_py's BLE (through bleak)
   also runs on macOS and Windows.
 

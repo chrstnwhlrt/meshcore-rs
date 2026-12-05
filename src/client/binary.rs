@@ -4,7 +4,7 @@
 //! reply. The reader binds the tag to the request as soon as `MSG_SENT`
 //! arrives, so the answer is parsed by its type ([`Event::StatusResponse`],
 //! [`Event::TelemetryResponse`], ...) besides the raw [`Event::BinaryResponse`].
-//! A sensor's pushes carry the push tag of their subscription instead (see
+//! Telemetry pushes carry the push tag of their subscription instead (see
 //! [`MeshCore::telemetry_subscribe`]).
 
 use std::time::Duration;
@@ -103,7 +103,7 @@ fn encoded_min_deltas(min_deltas: MinDeltas<'_>) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-/// Unbinds the push tag of a subscription that ends without the sensor's
+/// Unbinds the push tag of a subscription that ends without the node's
 /// grant: refused, unanswered, failed or given up halfway, as meshcore_py
 /// unbinds it then. An answer that comes later binds nothing.
 struct PushTagBinding<'a> {
@@ -199,7 +199,7 @@ impl MeshCore {
             .await
     }
 
-    /// The same, for a subscription whose push tag the sensor's answer binds
+    /// The same, for a subscription whose push tag the node's answer binds
     /// for the time it grants, or unbinds when it refuses.
     async fn binary_request_binding<T>(
         &self,
@@ -445,15 +445,17 @@ impl MeshCore {
         })
     }
 
-    /// Subscribes to a sensor's telemetry pushes (needs a login with read
-    /// access). The pushes arrive as [`Event::BinaryResponse`] with the tag
-    /// `u32::from_le_bytes(push_tag)`: the sensor's clock (4 bytes), then LPP
+    /// Subscribes to the telemetry pushes of a sensor, or of a repeater from
+    /// firmware 1.19 on (needs a login with read access; the node does not
+    /// answer a guest). The pushes arrive as [`Event::BinaryResponse`] with the
+    /// tag `u32::from_le_bytes(push_tag)`: the node's clock (4 bytes), then LPP
     /// readings; [`telemetry_subscribe`](Self::telemetry_subscribe) reads them
     /// too. The sensor and the companion need firmware 1.18 or later: an older
-    /// companion drops the pushes. `min_deltas` are the least changes that make
-    /// the sensor push, 3 to 14 bytes: readings ([`MinDelta`](crate::MinDelta))
-    /// the library encodes, or bytes LPP encoded as the sensor reads them (per
-    /// reading its channel, its type and the least change).
+    /// companion drops the pushes. A repeater grants an hour at most.
+    /// `min_deltas` are the least changes that make the node push, 3 to 14
+    /// bytes: readings ([`MinDelta`](crate::MinDelta)) the library encodes, or
+    /// bytes LPP encoded as the node reads them (per reading its channel, its
+    /// type and the least change).
     pub async fn req_subscribe_sync<'a>(
         &self,
         dst: &PublicKey,
@@ -467,18 +469,18 @@ impl MeshCore {
             .await
     }
 
-    /// Subscribes to a sensor's telemetry pushes as
+    /// Subscribes to telemetry pushes as
     /// [`req_subscribe_sync`](Self::req_subscribe_sync) does, and reads them:
     /// each push comes as [`Event::PushedTelemetry`] too, after the raw
     /// [`Event::BinaryResponse`], until the subscription expires or
     /// [`req_unsubscribe_sync`](Self::req_unsubscribe_sync) ends it. Without
     /// a push tag a random one is taken that no request or subscription
-    /// waits under; the answer gives the tag when the sensor grants the
+    /// waits under; the answer gives the tag when the node grants the
     /// subscription ([`SensorSubscription::push_tag`]).
     ///
     /// As in meshcore_py, the push tag is bound before the request goes out,
     /// so a push that overtakes the answer is read too. The answer binds it
-    /// for the time the sensor grants, which may be less than asked for; a
+    /// for the time the node grants, which may be less than asked for; a
     /// refusal, no answer, a failure or the call given up halfway unbinds it,
     /// and an answer that comes after binds nothing. A push carries only
     /// its tag, so the key prefix in [`PushedTelemetry`](crate::PushedTelemetry)

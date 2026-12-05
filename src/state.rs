@@ -24,7 +24,7 @@ use crate::types::{
 pub(crate) enum RequestKind {
     Binary(BinaryReqType),
     Anon(AnonReqType),
-    /// A sensor's pushes, under the push tag of a subscription: bound before
+    /// Telemetry pushes, under the push tag of a subscription: bound before
     /// its request goes out and until the subscription expires, for every
     /// push (meshcore_py's `PUSHED_TELEMETRY` with `is_persistent`).
     PushedTelemetry,
@@ -41,7 +41,7 @@ pub(crate) struct PreparedRequest {
     /// The suggested timeout is multiplied by this (anonymous requests: hops + 1).
     pub(crate) timeout_factor: u32,
     pub(crate) neighbours_prefix_len: u8,
-    /// For a subscription: the push tag that the sensor's answer binds for
+    /// For a subscription: the push tag that the node's answer binds for
     /// the time it grants, or unbinds when it refuses.
     pub(crate) push_tag: Option<[u8; 4]>,
 }
@@ -297,6 +297,9 @@ impl State {
                             snr: logged.snr,
                             recv_time: logged.recv_time,
                             attempt: logged.decrypted.as_ref().map_or(0, |d| d.attempt),
+                            transport_code: logged.transport_code,
+                            scope_matches: logged.scope_matches.clone(),
+                            scope: logged.scope.clone(),
                         });
                     }
                 }
@@ -576,7 +579,7 @@ impl State {
             RequestKind::Binary(BinaryReqType::TelemSubscribe) => {
                 if let Some(push_tag) = request.push_tag {
                     match body {
-                        // the sensor may grant less than asked for
+                        // the node may grant less than asked for
                         [low, high, ..] if [*low, *high] != [0, 0] => {
                             let expiry = u16::from_le_bytes([*low, *high]);
                             self.bind_push_tag(push_tag, prefix, expiry);

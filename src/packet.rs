@@ -1,10 +1,13 @@
-//! Parses mesh packets from the RX log and decrypts group texts of known
-//! channels (meshcore_py's `MeshcorePacketParser`).
+//! Parses mesh packets from the RX log, decrypts group texts of known
+//! channels and matches transport codes to known scopes (meshcore_py's
+//! `MeshcorePacketParser`).
 
 use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
+use crate::client::FloodScope;
+use crate::error::{Error, Result};
 use crate::protocol::bytes::{ByteReader, lossy_ignore};
 use crate::types::contact::PublicKey;
 use crate::types::device::ChannelInfo;
@@ -25,17 +28,22 @@ pub(crate) struct LoggedGroupPacket {
     pub(crate) rssi: i8,
     pub(crate) snr: f32,
     pub(crate) recv_time: u64,
+    pub(crate) transport_code: Option<[u8; 4]>,
+    pub(crate) scope_matches: Vec<String>,
+    pub(crate) scope: Option<String>,
     pub(crate) decrypted: Option<DecryptedGroupText>,
 }
 
-/// Channels known from `CHANNEL_INFO` replies and `set_channel`, and recent
-/// group packets.
+/// Channels known from `CHANNEL_INFO` replies and `set_channel`, recent group
+/// packets, and the scopes to recognise in transport codes.
 #[derive(Debug)]
 pub(crate) struct PacketParser {
     channels: Vec<Option<ChannelInfo>>,
     log: Vec<LoggedGroupPacket>,
     pub(crate) decrypt_channels: bool,
     keep_channel_secrets: bool,
+    /// `#name` and key of each known scope, in the order they became known.
+    known_scopes: Vec<(String, [u8; 16])>,
 }
 
 impl Default for PacketParser {
@@ -45,7 +53,46 @@ impl Default for PacketParser {
             log: Vec::new(),
             decrypt_channels: false,
             keep_channel_secrets: true,
+            known_scopes: Vec::new(),
         }
+    }
+}
+
+/// A scope name as the known scopes take it: refused where meshcore_py
+/// refuses it, else in its `#name` form with its key, the firmware's key for
+/// the name unless one is given.
+pub(crate) fn known_scope(name: &str, key: Option<[u8; 16]>) -> Result<(String, [u8; 16])> {
+    // meshcore_py checks the name as given, before it adds the '#'.
+    if matches!(name, "" | "0" | "None" | "*") {
+        return Err(Error::invalid(format!(
+            "{name:?} is not a usable scope name"
+        )));
+    }
+    let name = if name.starts_with('#') {
+        name.to_string()
+    } else {
+        format!("#{name}")
+    };
+    let key = key.unwrap_or_else(|| FloodScope::key_for_name(&name));
+    Ok((name, key))
+}
+
+/// The transport code a node writes into a packet it floods in the scope
+/// with this key (the firmware's `TransportKey::calcTransportCode`):
+/// HMAC-SHA256 over the payload type and the payload, its first two bytes as
+/// they go out, except that 00 00 goes out as 01 00 and ff ff as fe ff (the
+/// firmware keeps codes 0 and 0xffff free).
+fn transport_code_for(key: &[u8; 16], payload_type: u8, pkt_payload: &[u8]) -> [u8; 2] {
+    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(key) else {
+        return [0, 0];
+    };
+    mac.update(&[payload_type]);
+    mac.update(pkt_payload);
+    let tag = mac.finalize().into_bytes();
+    match [tag[0], tag[1]] {
+        [0x00, 0x00] => [0x01, 0x00],
+        [0xff, 0xff] => [0xfe, 0xff],
+        code => code,
     }
 }
 
@@ -84,6 +131,40 @@ impl PacketParser {
     #[cfg(test)]
     pub(crate) fn knows_channels(&self) -> bool {
         self.channels.iter().any(Option::is_some)
+    }
+
+    /// Makes a scope known, or gives a known one this key (it keeps its place).
+    pub(crate) fn add_known_scope(&mut self, name: String, key: [u8; 16]) {
+        match self
+            .known_scopes
+            .iter_mut()
+            .find(|(known, _)| *known == name)
+        {
+            Some(entry) => entry.1 = key,
+            None => self.known_scopes.push((name, key)),
+        }
+    }
+
+    /// Forgets all known scopes.
+    pub(crate) fn clear_known_scopes(&mut self) {
+        self.known_scopes.clear();
+    }
+
+    /// The known scopes whose code for this packet is its first transport
+    /// code, in the order they became known.
+    fn scope_matches(
+        &self,
+        transport_code: [u8; 4],
+        payload_type: u8,
+        pkt_payload: &[u8],
+    ) -> Vec<String> {
+        self.known_scopes
+            .iter()
+            .filter(|(_, key)| {
+                transport_code_for(key, payload_type, pkt_payload) == transport_code[..2]
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// The logged packet whose decrypted message has this hash.
@@ -134,6 +215,14 @@ impl PacketParser {
             .to_vec();
         let pkt_payload = reader.rest().to_vec();
         let pkt_hash = hash4(&[&pkt_payload]);
+        let scope_matches = transport_code.map_or_else(Vec::new, |code| {
+            self.scope_matches(code, payload_type.bits(), &pkt_payload)
+        });
+        // A 2-byte code can match several scopes; then none is the scope.
+        let scope = match scope_matches.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
 
         let content = match payload_type {
             PayloadType::GrpTxt => {
@@ -145,6 +234,9 @@ impl PacketParser {
                         rssi,
                         snr,
                         recv_time,
+                        transport_code,
+                        scope_matches: scope_matches.clone(),
+                        scope: scope.clone(),
                         decrypted: group.decrypted.clone(),
                     });
                 }
@@ -162,6 +254,8 @@ impl PacketParser {
             payload_type,
             payload_ver,
             transport_code,
+            scope_matches,
+            scope,
             path_len,
             path_hash_size,
             path,
@@ -420,6 +514,138 @@ mod tests {
         assert!(parser.find_by_msg_hash(message_hash(24, b"x")).is_none());
         assert!(parser.find_by_msg_hash(message_hash(25, b"x")).is_some());
         assert!(parser.find_by_msg_hash(message_hash(100, b"x")).is_some());
+    }
+
+    /// A text packet flooded in a scope: transport route, this code and 2
+    /// reserved bytes, no path.
+    fn scoped_text(code: [u8; 2], payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![2 << 2, code[0], code[1], 0, 0, 0];
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn add_scope(parser: &mut PacketParser, name: &str, key: Option<[u8; 16]>) {
+        let (name, key) = known_scope(name, key).unwrap();
+        parser.add_known_scope(name, key);
+    }
+
+    #[test]
+    fn transport_codes_keep_00_00_and_ff_ff_free() {
+        // payloads whose HMAC for #north begins with 00 00 and ff ff (found by
+        // search, as in make_frames.py): the firmware sends 01 00 and fe ff
+        let north = FloodScope::key_for_name("#north");
+        for (payload, hmac, code) in [
+            ([0xcd, 0x45, 0x01, 0x00], [0x00, 0x00], [0x01, 0x00]),
+            ([0xfe, 0x80, 0x01, 0x00], [0xff, 0xff], [0xfe, 0xff]),
+        ] {
+            let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&north).unwrap();
+            mac.update(&[2]);
+            mac.update(&payload);
+            assert_eq!(mac.finalize().into_bytes()[..2], hmac);
+            assert_eq!(transport_code_for(&north, 2, &payload), code);
+
+            let mut parser = PacketParser::default();
+            add_scope(&mut parser, "#north", None);
+            let info = parser.parse(&scoped_text(code, &payload), 0.0, 0, 0);
+            assert_eq!(info.unwrap().scope.as_deref(), Some("#north"));
+            let info = parser.parse(&scoped_text(hmac, &payload), 0.0, 0, 0);
+            assert_eq!(info.unwrap().scope_matches, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn transport_codes_name_the_one_known_scope_that_matches() {
+        let mut parser = PacketParser::default();
+        let payload = [0x5f, 0x11, 1, 2, 3];
+        let south = FloodScope::key_for_name("#south");
+        let packet = scoped_text(transport_code_for(&south, 2, &payload), &payload);
+        // no scope known yet
+        let info = parser.parse(&packet, 0.0, 0, 0).unwrap();
+        assert_eq!(info.transport_code.map(|c| c[2..] == [0, 0]), Some(true));
+        assert_eq!(info.scope_matches, Vec::<String>::new());
+        assert_eq!(info.scope, None);
+
+        add_scope(&mut parser, "#north", None);
+        add_scope(&mut parser, "south", None);
+        let info = parser.parse(&packet, 0.0, 0, 0).unwrap();
+        assert_eq!(info.scope_matches, ["#south"]);
+        assert_eq!(info.scope.as_deref(), Some("#south"));
+        // the payload type is part of the code: the same bytes as an ACK
+        let mut ack = packet.clone();
+        ack[0] = 3 << 2;
+        let info = parser.parse(&ack, 0.0, 0, 0).unwrap();
+        assert_eq!(info.scope_matches, Vec::<String>::new());
+
+        // another scope with the same key: both match, neither is the scope
+        add_scope(&mut parser, "#twin", Some(south));
+        let info = parser.parse(&packet, 0.0, 0, 0).unwrap();
+        assert_eq!(info.scope_matches, ["#south", "#twin"]);
+        assert_eq!(info.scope, None);
+
+        // a packet without transport codes matches none
+        let mut flood = vec![(2 << 2) | 1, 0];
+        flood.extend(payload);
+        let info = parser.parse(&flood, 0.0, 0, 0).unwrap();
+        assert_eq!(info.transport_code, None);
+        assert_eq!(info.scope_matches, Vec::<String>::new());
+
+        parser.clear_known_scopes();
+        let info = parser.parse(&packet, 0.0, 0, 0).unwrap();
+        assert_eq!(info.scope_matches, Vec::<String>::new());
+    }
+
+    #[test]
+    fn known_scopes_take_names_as_meshcore_py_does() {
+        for name in ["", "0", "None", "*"] {
+            assert!(
+                matches!(known_scope(name, None), Err(Error::InvalidArgument(_))),
+                "{name:?}"
+            );
+        }
+        // checked as given, before the '#' is added
+        assert_eq!(known_scope("#0", None).unwrap().0, "#0");
+        let north = known_scope("north", None).unwrap();
+        assert_eq!(north, known_scope("#north", None).unwrap());
+        assert_eq!(north.1, Sha256::digest(b"#north")[..16]);
+        assert_eq!(
+            known_scope("x", Some([7; 16])).unwrap(),
+            ("#x".to_string(), [7; 16])
+        );
+        // a known name gets the new key and keeps its place
+        let mut parser = PacketParser::default();
+        parser.add_known_scope("#a".into(), [1; 16]);
+        parser.add_known_scope("#b".into(), [2; 16]);
+        parser.add_known_scope("#a".into(), [3; 16]);
+        assert_eq!(
+            parser.known_scopes,
+            [("#a".to_string(), [3; 16]), ("#b".to_string(), [2; 16])]
+        );
+    }
+
+    #[test]
+    fn the_channel_log_keeps_the_scope_of_each_packet() {
+        let public = channel(0, "#public");
+        let mut parser = PacketParser::default();
+        parser.add_channel(&public);
+        parser.decrypt_channels = true;
+        add_scope(&mut parser, "#north", None);
+        let flood = group_packet(&public, 7, "x", &[]);
+        // the same packet flooded in #north
+        let north = FloodScope::key_for_name("#north");
+        let code = transport_code_for(&north, 5, &flood[2..]);
+        let mut scoped = vec![5 << 2, code[0], code[1], 0, 0];
+        scoped.extend_from_slice(&flood[1..]);
+        parser.parse(&scoped, 0.0, 0, 0).unwrap();
+        let logged = parser.find_by_msg_hash(message_hash(7, b"x")).unwrap();
+        assert_eq!(logged.transport_code, Some([code[0], code[1], 0, 0]));
+        assert_eq!(logged.scope_matches, ["#north"]);
+        assert_eq!(logged.scope.as_deref(), Some("#north"));
+        // a repeat without transport codes is the one found then
+        parser.parse(&flood, 0.0, 0, 0).unwrap();
+        let logged = parser.find_by_msg_hash(message_hash(7, b"x")).unwrap();
+        assert_eq!(logged.transport_code, None);
+        assert_eq!(logged.scope_matches, Vec::<String>::new());
+        assert_eq!(logged.scope, None);
     }
 
     #[test]

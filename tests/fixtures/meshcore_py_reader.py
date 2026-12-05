@@ -1,8 +1,9 @@
 """Feeds device frames through meshcore_py's MessageReader and prints one JSON
 line per event, the reference the parity test (tests/parity.rs) compares with.
 Channel log decryption is on, binary requests of every typed kind are
-pending, and a sensor's push tag is bound as telemetry_subscribe binds it (as
-the parity test sends them first).
+pending, a sensor's push tag is bound as telemetry_subscribe binds it (as
+the parity test sends them first), and four scopes are known: #north and
+#south by name, #twin-a and #twin-b with the same key of their own.
 
 Regenerate the fixtures after updating meshcore_py:
 
@@ -70,6 +71,11 @@ async def main():
     kind = BinaryReqType.PUSHED_TELEMETRY
     tag = (0xA1000000 + kind.value).to_bytes(4, "little").hex()
     reader.register_binary_request("11" * 6, tag, kind, 3600, is_persistent=True)
+    # as MeshCore.set_known_scopes(["#north", "south"]) and add_known_scope
+    for name in ["#north", "south"]:
+        reader.packet_parser.add_known_scope(name)
+    for name in ["twin-a", "#twin-b"]:
+        reader.packet_parser.add_known_scope(name, bytes(range(16, 32)))
     for line in open(frames_path):
         collect.events.clear()
         await reader.handle_rx(bytearray.fromhex(line.strip()))

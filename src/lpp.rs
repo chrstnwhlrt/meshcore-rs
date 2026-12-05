@@ -3,10 +3,10 @@
 //! Readings are decoded with the type table of pycayennelpp, which meshcore_py
 //! uses; voltage and current are read signed, as meshcore_py reads them.
 //! Min/max/average series ([`parse_mma`]) follow the firmware's own table, and
-//! so do the min deltas of a subscription ([`MinDelta`]), which the sensor
-//! reads with it. Decoding ends at channel 0, where the zero bytes that pad
-//! encrypted answers begin. It also ends at the first reading of an unknown
-//! type or one cut short, which is kept with the bytes after it as
+//! so do the min deltas of a subscription ([`MinDelta`]), which sensors and
+//! repeaters read with it. Decoding ends at channel 0, where the zero bytes
+//! that pad encrypted answers begin. It also ends at the first reading of an
+//! unknown type or one cut short, which is kept with the bytes after it as
 //! `undecoded`.
 
 use crate::error::{Error, Result};
@@ -459,10 +459,10 @@ impl Telemetry {
 }
 
 /// Size, multiplier and signedness the firmware's `LPPData` helper gives a type
-/// code: the sensor writes min/max/average series and reads the min deltas of
-/// a subscription with it. Voltage and current are unsigned there, so they are
-/// not read signed as in telemetry, and humidity has 2 bytes of 0.1 %. A type
-/// it does not know has 1 byte.
+/// code: sensors write min/max/average series with it, and sensors and
+/// repeaters read the min deltas of a subscription with it. Voltage and
+/// current are unsigned there, so they are not read signed as in telemetry,
+/// and humidity has 2 bytes of 0.1 %. A type it does not know has 1 byte.
 fn sensor_layout(code: u8) -> (usize, f64, bool) {
     let size = match code {
         136 => 9,
@@ -483,20 +483,22 @@ fn sensor_layout(code: u8) -> (usize, f64, bool) {
     (size, multiplier, signed)
 }
 
-/// The least change of one reading that makes a subscribed sensor push (see
+/// The least change of one reading that makes a subscribed node push (see
 /// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe)).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MinDelta {
-    /// The reading's channel (1 is the sensor itself).
+    /// The reading's channel (1 is the node itself).
     pub channel: u8,
-    /// The reading's type: one of a single value, as the sensor compares one
+    /// The reading's type: one of a single value, as the node compares one
     /// number per reading, or GPS (see `value`); not colour, accelerometer or
     /// gyrometer.
     pub lpp_type: LppType,
     /// The least change, in the type's unit (°C, V, ...). For GPS it is the
-    /// least distance moved, in metres, which a sensor with movement
-    /// detection compares with the distance from its last position (firmware
-    /// after 1.18.0; 1.18.0 reads the bytes as one number).
+    /// least distance moved, in metres, which a sensor compares with the
+    /// distance from its last position (firmware 1.19 and later; sensors
+    /// before 1.19 and repeaters read the bytes as one number). A sensor
+    /// refuses a subscription with it to a client logged in with its
+    /// read-only password, which gives no location.
     pub value: f64,
 }
 
@@ -512,13 +514,13 @@ impl MinDelta {
         }
     }
 
-    /// Appends channel, type and the value as the sensor reads them, in the
+    /// Appends channel, type and the value as the node reads them, in the
     /// firmware's layout, rounded to the type's step (halves to even, as
     /// meshcore_py rounds a GPS distance).
     fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
         let name = self.lpp_type.name();
         if self.lpp_type == LppType::Gps {
-            // The sensor reads the first 4 bytes of the reading's 9 as a
+            // A sensor reads the first 4 bytes of the reading's 9 as a
             // distance (LPP_DISTANCE, unsigned, in mm) and skips the rest.
             let mm = (self.value * 1000.0).round_ties_even();
             // not a number fails the range too
@@ -569,13 +571,13 @@ impl MinDelta {
     }
 }
 
-/// The changes that make a subscribed sensor push, as
+/// The changes that make a subscribed node push, as
 /// [`MeshCore::req_subscribe_sync`](crate::MeshCore::req_subscribe_sync) and
 /// [`MeshCore::telemetry_subscribe`](crate::MeshCore::telemetry_subscribe) take
 /// them: LPP encoded, or readings for the library to encode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MinDeltas<'a> {
-    /// Encoded as the sensor reads them: per reading its channel, its type and
+    /// Encoded as the node reads them: per reading its channel, its type and
     /// the least change in the firmware's layout.
     Encoded(&'a [u8]),
     /// Readings to encode.

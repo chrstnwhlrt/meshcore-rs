@@ -22,7 +22,7 @@ tokio-serial = "5.5.0"
 log = "0.4.35"
 # Channel keys, flood scope keys, packet and message hashes
 sha2 = "0.11.1"
-# Matching group packets in the RX log to their channel
+# Matching group packets in the RX log to their channel, transport codes to scopes
 hmac = "0.13.0"
 # Decrypting group packets in the RX log
 aes = "0.9.4"
