@@ -7,7 +7,7 @@
 //! part of its name or as the first MeshCore device in range; frames are
 //! written with response, and a write that does not finish within 10 s takes
 //! the link down. The later links go to the device found, where meshcore_py
-//! searches again once a link went down.
+//! searches again for every attempt after the one that found it.
 //!
 //! MeshCore takes frames only over a paired link. A PIN pairs a device that is
 //! not paired yet, and pairs it anew when it has forgotten the pairing (after
@@ -110,9 +110,9 @@ pub struct BleConfig {
     /// `MeshCore` count: a companion given a BLE name of its own (firmware
     /// 1.19, CLI `set ble.name`) is found by its address only. Once the
     /// transport found a device, its later links (a reconnect, another
-    /// `connect`) go to that device's address. meshcore_py searches again once
-    /// a link went down, so with a part of a name or none it can reach another
-    /// device than the one it lost.
+    /// `connect`) go to that device's address. meshcore_py searches again for
+    /// every attempt after the one that found the device, so with a part of a
+    /// name or none it can reach another device than the one it lost.
     pub address: Option<String>,
     /// The PIN to pair with (six digits at most) when the device is not paired
     /// yet, or has forgotten the pairing (shown on the device's display, or

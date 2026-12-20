@@ -70,16 +70,18 @@ impl MeshCore {
     /// Starts the session (`CMD_APP_START`) and returns the device's own
     /// information. Also stops a contact list the device is still sending.
     pub async fn send_appstart(&self) -> Result<SelfInfo> {
-        self.send_appstart_timeout(self.default_timeout()).await
+        self.app_start(None, self.default_timeout()).await
     }
 
-    pub(crate) async fn send_appstart_timeout(&self, timeout: Duration) -> Result<SelfInfo> {
-        self.request(
-            APP_START,
-            timeout,
-            reply!(Event::SelfInfo(info) => (**info).clone()),
-        )
-        .await
+    /// `APP_START`, with `link` only on the link of that generation (the one
+    /// a connect or reconnect opened, whose session it starts): on another one
+    /// it fails with [`Error::NotConnected`].
+    pub(crate) async fn app_start(&self, link: Option<u64>, timeout: Duration) -> Result<SelfInfo> {
+        let mut turn = self.turn().await;
+        turn.link = link;
+        let reply = reply!(Event::SelfInfo(info) => (**info).clone());
+        let (info, _) = turn.request(APP_START, timeout, reply).await?;
+        Ok(info)
     }
 
     /// Queries the firmware (`CMD_DEVICE_QUERY`, protocol version 3). Messages

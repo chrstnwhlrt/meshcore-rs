@@ -305,6 +305,8 @@ struct Turn<'a> {
     client: &'a MeshCore,
     /// Told when the frame goes out.
     begun: Option<oneshot::Receiver<()>>,
+    /// The generation of the only link the frame may go out on.
+    link: Option<u64>,
     _lock: tokio::sync::MutexGuard<'a, ()>,
 }
 
@@ -338,7 +340,9 @@ impl Turn<'_> {
         }
         let (frames, generation, events) = {
             let connection = lock(&self.client.inner.connection);
-            let link = connection.link.as_ref().filter(|link| !link.leaving);
+            let link = connection.link.as_ref().filter(|link| {
+                !link.leaving && self.link.is_none_or(|wanted| wanted == link.generation)
+            });
             let link = link.ok_or(Error::NotConnected)?;
             prepare(&mut self.client.state());
             // Subscribed here, the events start on this link: they hold no
@@ -603,7 +607,7 @@ impl MeshCore {
         let (before, closed) = self.take_down(None, false);
         let _ = tokio::time::timeout(CLOSE_WAIT, closed).await;
         let generation = open_link(&Arc::downgrade(&self.inner), before, false).await?;
-        match self.send_appstart_timeout(APPSTART_TIMEOUT).await {
+        match self.app_start(Some(generation), APPSTART_TIMEOUT).await {
             Ok(info) => {
                 kick_auto_fetch(&self.inner);
                 Ok(info)
@@ -621,8 +625,10 @@ impl MeshCore {
     /// `manual_disconnect`, when it was up). Automatic contact updates stay on
     /// and work again after the next [`connect`](Self::connect). A command in
     /// flight has half a second to finish before: a message the device is
-    /// handing out would be lost. Those that wait for their turn are not sent
-    /// any more.
+    /// handing out would be lost. Meanwhile the client is not
+    /// [connected](Self::is_connected), those that wait for their turn are not
+    /// sent any more, and a link that drops is reported gone with
+    /// `manual_disconnect` too, without reconnecting.
     ///
     /// The link is down when this returns: a serial port can be opened again,
     /// and a BLE device is free for other apps, for which this waits the 2 s
@@ -707,10 +713,15 @@ impl MeshCore {
         (connection.generation, closed)
     }
 
-    /// True while the link is up.
+    /// True while the link is up and takes commands: false from the start of
+    /// a [`disconnect`](Self::disconnect) on, also while that lets the command
+    /// in flight finish, as meshcore_py's `is_connected` while it stops.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        lock(&self.inner.connection).link.is_some()
+        lock(&self.inner.connection)
+            .link
+            .as_ref()
+            .is_some_and(|link| !link.leaving)
     }
 
     /// Where the current or last link goes: serial port, `host:port` or the
@@ -1087,6 +1098,7 @@ impl MeshCore {
         Turn {
             client: self,
             begun: None,
+            link: None,
             _lock: lock,
         }
     }
@@ -1303,14 +1315,25 @@ fn spawn_reader(
 }
 
 /// The link with `generation` dropped: closes it, and reconnects or reports it.
+/// One a disconnect is taking down ends as that disconnect, which reports it
+/// gone (`manual_disconnect`), as meshcore_py does for a link that ends while
+/// it stops.
 fn link_lost(inner: &Arc<Inner>, generation: u64, reason: String) {
     let mut connection = lock(&inner.connection);
-    if !connection.has_link(generation) {
+    let Some(leaving) = connection
+        .link
+        .as_ref()
+        .filter(|link| link.generation == generation)
+        .map(|link| link.leaving)
+    else {
         return;
-    }
+    };
     inner.dispatcher.set_link(0);
     connection.close_link();
     log::info!(target: "meshcore", "connection lost: {reason}");
+    if leaving {
+        return;
+    }
     if inner.options.auto_reconnect && inner.options.max_reconnect_attempts > 0 {
         let task = tokio::spawn(reconnect(Arc::downgrade(inner), generation, reason));
         if let Some(old) = lock(&inner.background).reconnect.replace(task) {
@@ -1356,7 +1379,7 @@ async fn reconnect(weak: Weak<Inner>, lost: u64, reason: String) {
         // info. A failure is logged in words of its own: meshcore_py's
         // "Reconnect callback failed" comes only from an exception, which its
         // APP_START does not raise.
-        if let Err(err) = client.send_appstart_timeout(APPSTART_TIMEOUT).await {
+        if let Err(err) = client.app_start(Some(generation), APPSTART_TIMEOUT).await {
             log::warn!(
                 target: "meshcore",
                 "could not start the session after reconnecting: {err}"

@@ -209,7 +209,8 @@ fn a_companion_is_found_by_address_and_name() {
 #[test]
 fn later_links_go_to_the_companion_found_first() {
     // a reconnect and another connect do not look for the name again, which
-    // may find another device; meshcore_py does so once a link went down
+    // may find another device; meshcore_py does so for every attempt after the
+    // one that found it
     run(later_links_go_to_the_companion_found_first, async |bluez| {
         let options = Options {
             auto_reconnect: true,

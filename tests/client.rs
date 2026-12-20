@@ -4762,9 +4762,96 @@ async fn a_disconnect_that_waits_for_a_reply_gives_way_to_a_connect() {
     assert!(!poll_once(&mut disconnect).await);
     drop(disconnect);
     device.settle().await;
-    assert!(mc.is_connected());
+    assert!(device.has_client() && !mc.is_connected());
     tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!device.has_client());
+}
+
+/// Starts a command the device does not answer and a disconnect, which waits
+/// for that command.
+async fn disconnect_behind_a_command(
+    mc: &meshcore::MeshCore,
+    device: &Device,
+) -> (
+    tokio::task::JoinHandle<meshcore::Result<u32>>,
+    tokio::task::JoinHandle<meshcore::Result<()>>,
+) {
+    let command = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.get_time().await }
+    });
+    device.settle().await;
+    let disconnect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.disconnect().await }
+    });
+    device.settle().await;
+    (command, disconnect)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_whose_disconnect_waits_for_a_command_is_not_connected() {
+    // as meshcore_py's is_connected while it stops: the link is still up, but
+    // takes no more commands
+    let (mc, device) = client(Options::default(), |_| vec![]);
+    mc.connect().await.unwrap();
+    let (command, disconnect) = disconnect_behind_a_command(&mc, &device).await;
+    assert_eq!(device.closes(), 0);
     assert!(!mc.is_connected());
+    assert!(format!("{mc:?}").contains("connected: false"));
+    assert!(matches!(mc.get_bat().await, Err(Error::NotConnected)));
+    disconnect.await.unwrap().unwrap();
+    assert!(matches!(command.await.unwrap(), Err(Error::ConnectionLost)));
+    assert_eq!(device.closes(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_lost_while_a_disconnect_waits_ends_as_the_disconnect() {
+    // reported once, as manual_disconnect, and not reconnected, as in
+    // meshcore_py when the link ends while it stops
+    for auto_reconnect in [false, true] {
+        let options = Options {
+            auto_reconnect,
+            ..Options::default()
+        };
+        let (mc, device) = client(options, |_| vec![]);
+        mc.connect().await.unwrap();
+        let mut events = mc.subscribe();
+        let (command, disconnect) = disconnect_behind_a_command(&mc, &device).await;
+        device.drop_link().await;
+        assert!(matches!(command.await.unwrap(), Err(Error::ConnectionLost)));
+        disconnect.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(device.opens(), 1, "reconnected");
+        assert!(!mc.is_connected());
+        let reported: Vec<String> = std::iter::from_fn(|| events.try_recv())
+            .filter_map(|event| match event {
+                Event::Disconnected { reason } => Some(reason),
+                Event::Connected { .. } => Some("connected".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            ["manual_disconnect"],
+            "auto_reconnect {auto_reconnect}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connect_starts_the_session_on_its_own_link_only() {
+    // its link is up, but the connect is polled again only after another one
+    // took over: the session it would start is the other link's
+    let (mc, device) = client(Options::default(), |_| vec![]);
+    let mut first = Box::pin(mc.connect());
+    assert!(!poll_once(&mut first).await);
+    device.settle().await;
+    assert_eq!(device.opens(), 1);
+    mc.connect().await.unwrap();
+    assert!(matches!(first.await, Err(Error::NotConnected)));
+    assert_eq!(device.commands_with(1).len(), 1);
+    assert!(mc.is_connected());
 }
 
 #[tokio::test(start_paused = true)]

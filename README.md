@@ -17,7 +17,7 @@ and keeps its command names, event types and payload fields.
 
 ## Status
 
-The library follows meshcore_py 2.3.23 and the companion protocol of firmware
+The library follows meshcore_py 2.3.25 and the companion protocol of firmware
 1.19.0, including paths with 2 and 3 byte hashes per hop. The parser covers
 every response and push code that firmware sends. A parity test runs the same 85
 device frames through meshcore_py and through this library, with channel log
@@ -676,9 +676,14 @@ meshcore_py leaves a gap:
   before the new one comes up; meshcore_py's serial and TCP connections open a
   second link next to the first, and it reports only the new one.
 - A `disconnect` or another `connect` that comes in while a `connect` opens its
-  link counts, and the first one fails with `Error::NotConnected`; meshcore_py
-  opens that link all the same. One that comes in while the client reconnects
-  reports the connection gone; meshcore_py reports nothing then.
+  link counts, and the first one fails with `Error::NotConnected`. meshcore_py
+  opens that link all the same: with another `connect` both report
+  `connected`, and a `disconnect` closes the link once it is open and reports
+  it gone (`manual_disconnect`) although it never reported it up. A
+  `disconnect` or `connect` that comes in while the client reconnects reports
+  the connection gone; meshcore_py reports nothing then, unless a `disconnect`
+  comes while an attempt opens a link, which it then closes and reports gone
+  that way too.
 - With `max_reconnect_attempts` 0, the `Disconnected` event of a lost link
   serializes with `reconnect_failed` false; meshcore_py reports true there,
   with or without automatic reconnecting, as its count of attempts (none)
@@ -702,11 +707,10 @@ meshcore_py leaves a gap:
   after 10 s (`TcpTransport::connect_timeout`), where meshcore_py waits as
   long as the system does.
 - Over BLE, a reconnect or a later `connect` goes to the device found first,
-  by its address. meshcore_py keeps that device only for the attempts before a
-  link is made. Once a link went down, it searches again by the part of the
-  name it was given, or for the first device in range, and can reach another
-  device than the one it lost, although its comment says it reconnects to the
-  same one.
+  by its address. meshcore_py keeps a device it found only for the attempt that
+  found it: every later one, each attempt of a reconnect included, searches
+  again by the part of the name it was given, or for the first device in range,
+  and can reach another device than the one it lost.
 - A BLE scan or name search also finds a device this computer is still
   connected to, for example right after another program let go of it;
   meshcore_py finds only advertising devices and misses it for a few seconds.
