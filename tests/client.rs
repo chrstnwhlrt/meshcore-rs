@@ -248,6 +248,7 @@ async fn a_connect_takes_over_from_a_reconnect() {
     let (mc, device) = client(options, |_| vec![]);
     device.one_link_at_a_time();
     mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
     device.during_next_open(tokio::time::sleep(Duration::from_secs(60)));
     device.drop_link().await;
     // the reconnect is opening the link
@@ -256,6 +257,12 @@ async fn a_connect_takes_over_from_a_reconnect() {
     mc.connect().await.unwrap();
     assert!(mc.is_connected());
     assert_eq!(device.opens(), 2);
+    // the connection reported gone, then the new link up; meshcore_py reports
+    // nothing gone then
+    assert_eq!(
+        connection_reports(&mut events),
+        ["manual_disconnect", "connected"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -4824,19 +4831,185 @@ async fn a_link_lost_while_a_disconnect_waits_ends_as_the_disconnect() {
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(device.opens(), 1, "reconnected");
         assert!(!mc.is_connected());
-        let reported: Vec<String> = std::iter::from_fn(|| events.try_recv())
-            .filter_map(|event| match event {
-                Event::Disconnected { reason } => Some(reason),
-                Event::Connected { .. } => Some("connected".into()),
-                _ => None,
-            })
-            .collect();
         assert_eq!(
-            reported,
+            connection_reports(&mut events),
             ["manual_disconnect"],
             "auto_reconnect {auto_reconnect}"
         );
     }
+}
+
+/// The connection events received so far: `connected`, `reconnected` or why
+/// the connection is gone.
+fn connection_reports(events: &mut Subscription) -> Vec<String> {
+    std::iter::from_fn(|| events.try_recv())
+        .filter_map(|event| match event {
+            Event::Disconnected { reason } => Some(reason),
+            Event::Connected { reconnected, .. } => Some(
+                if reconnected {
+                    "reconnected"
+                } else {
+                    "connected"
+                }
+                .into(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_done_while_a_disconnect_waits_is_not_reported() {
+    // its APP_START is answered while the disconnect waits for it: the link
+    // is not reported up again, only gone, as meshcore_py reports no reconnect
+    // that ends while it stops
+    let options = Options {
+        auto_reconnect: true,
+        ..Options::default()
+    };
+    // the reconnect's APP_START gets an answer of its own
+    let starts = Arc::new(AtomicU32::new(0));
+    let (mc, device) = client_on_device(options, {
+        let starts = Arc::clone(&starts);
+        move |cmd| match cmd[0] {
+            1 if starts.fetch_add(1, Ordering::SeqCst) == 0 => vec![self_info_frame("Node")],
+            1 => vec![self_info_frame("Again")],
+            _ => vec![],
+        }
+    });
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    device.slow_write(Duration::from_millis(300));
+    device.drop_link().await;
+    // the reconnect waits a second, opens the link and writes APP_START
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(device.opens(), 2);
+    mc.disconnect().await.unwrap();
+    // its answer came before the link was taken down
+    assert_eq!(mc.self_info().unwrap().name, "Again");
+    assert_eq!(connection_reports(&mut events), ["manual_disconnect"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_while_a_connect_starts_the_session_counts() {
+    // the answer to APP_START comes while the disconnect waits for it: the
+    // connect fails, the disconnect takes the link down and stops the fetching
+    let (mc, device) = client(Options::default(), |_| vec![]);
+    mc.start_auto_message_fetching();
+    device.slow_write(Duration::from_millis(300));
+    let connect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.connect().await }
+    });
+    device.settle().await;
+    assert!(device.has_client());
+    mc.disconnect().await.unwrap();
+    // NotConnected, as the answer came while the disconnect waited (without
+    // it, the link would go down under the connect: ConnectionLost)
+    assert!(matches!(connect.await.unwrap(), Err(Error::NotConnected)));
+    assert!(mc.self_info().is_some(), "the answer was not read");
+    assert!(!mc.is_connected() && !device.has_client());
+    // the fetching was stopped: the next link fetches nothing
+    device.slow_write(Duration::ZERO);
+    mc.connect().await.unwrap();
+    device.settle().await;
+    assert_eq!(device.commands_with(10), Vec::<Vec<u8>>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_while_a_connect_waits_for_its_turn_stops_the_fetching() {
+    // the connect's APP_START does not go out any more: the disconnect takes
+    // the link down and stops the automatic fetching, as any disconnect does
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        10 => vec![vec![10]],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    mc.start_auto_message_fetching();
+    device.settle().await;
+    // a command that holds the turn, as one that is not polled
+    let mut held = Box::pin(mc.get_time());
+    assert!(!poll_once(&mut held).await);
+    let connect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.connect().await }
+    });
+    device.settle().await;
+    assert_eq!(device.opens(), 2);
+    let disconnect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.disconnect().await }
+    });
+    device.settle().await;
+    drop(held);
+    assert!(matches!(connect.await.unwrap(), Err(Error::NotConnected)));
+    disconnect.await.unwrap().unwrap();
+    assert!(!mc.is_connected());
+    assert_eq!(device.commands_with(1).len(), 1, "its APP_START went out");
+    let fetched = device.commands_with(10).len();
+    mc.connect().await.unwrap();
+    device.settle().await;
+    assert_eq!(
+        device.commands_with(10).len(),
+        fetched,
+        "the fetching went on"
+    );
+}
+
+/// A device that answers `APP_START` and drops the link right after.
+struct AnswersThenDrops;
+
+/// Answers `APP_START`, then reports the link closed.
+struct AnswerThenClose(Option<tokio::sync::mpsc::Sender<meshcore::LinkEvent>>);
+
+impl meshcore::Transport for AnswersThenDrops {
+    fn open(&self) -> meshcore::transport::BoxFuture<'_, meshcore::Result<meshcore::Link>> {
+        Box::pin(async {
+            let (sender, events) = tokio::sync::mpsc::channel(4);
+            Ok(meshcore::Link {
+                info: "dropping".into(),
+                events,
+                writer: Box::new(AnswerThenClose(Some(sender))),
+            })
+        })
+    }
+
+    fn describe(&self) -> String {
+        "dropping".into()
+    }
+}
+
+impl meshcore::FrameWriter for AnswerThenClose {
+    fn write_frame<'a>(
+        &'a mut self,
+        frame: &'a [u8],
+    ) -> meshcore::transport::BoxFuture<'a, meshcore::Result<()>> {
+        Box::pin(async move {
+            if frame.first() == Some(&1)
+                && let Some(link) = self.0.take()
+            {
+                let info = meshcore::LinkEvent::Frame(self_info_frame("Node"));
+                let _ = link.send(info).await;
+                let _ = link.send(meshcore::LinkEvent::Closed("gone".into())).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn close(&mut self) -> meshcore::transport::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_lost_after_the_session_started_leaves_the_connect_done() {
+    // the session started, so the connect worked; the loss is reported as any
+    // other, and no disconnect or connect counts against it
+    let mc = meshcore::MeshCore::new(AnswersThenDrops, Options::default());
+    let mut events = mc.subscribe();
+    assert_eq!(mc.connect().await.unwrap().name, "Node");
+    assert!(!mc.is_connected());
+    assert_eq!(connection_reports(&mut events), ["connected", "gone"]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -140,6 +140,14 @@ impl Connection {
             .is_some_and(|link| link.generation == generation)
     }
 
+    /// The link that is up and takes commands, none while a disconnect takes
+    /// it down; with `generation`, only the link of that generation.
+    fn usable_link(&self, generation: Option<u64>) -> Option<&LinkHandle> {
+        self.link.as_ref().filter(|link| {
+            !link.leaving && generation.is_none_or(|wanted| wanted == link.generation)
+        })
+    }
+
     /// Takes the link down; its task closes it. The sender of what this
     /// returns goes once it is closed.
     fn close_link(&mut self) -> Option<watch::Receiver<()>> {
@@ -340,9 +348,7 @@ impl Turn<'_> {
         }
         let (frames, generation, events) = {
             let connection = lock(&self.client.inner.connection);
-            let link = connection.link.as_ref().filter(|link| {
-                !link.leaving && self.link.is_none_or(|wanted| wanted == link.generation)
-            });
+            let link = connection.usable_link(self.link);
             let link = link.ok_or(Error::NotConnected)?;
             prepare(&mut self.client.state());
             // Subscribed here, the events start on this link: they hold no
@@ -602,12 +608,19 @@ impl MeshCore {
     /// (the link is taken down again then). Automatic message fetching stays
     /// on either way and goes on with the next `connect` that works.
     /// [`Error::NotConnected`] or [`Error::ConnectionLost`] when a
-    /// `disconnect` or another `connect` came in meanwhile, which counts then.
+    /// `disconnect` or another `connect` came in meanwhile, which counts then,
+    /// also a `disconnect` that waits for the answer to `APP_START`.
     pub async fn connect(&self) -> Result<SelfInfo> {
         let (before, closed) = self.take_down(None, false);
         let _ = tokio::time::timeout(CLOSE_WAIT, closed).await;
         let generation = open_link(&Arc::downgrade(&self.inner), before, false).await?;
         match self.app_start(Some(generation), APPSTART_TIMEOUT).await {
+            // A disconnect or another connect that came in meanwhile counts
+            // and takes the link down itself (a disconnect also when it let
+            // the answer come first, and it stops the automatic fetching too).
+            // A link that dropped after the answer is lost as any other.
+            Ok(_) if self.superseded(generation) => Err(Error::NotConnected),
+            Err(err) if self.superseded(generation) => Err(err),
             Ok(info) => {
                 kick_auto_fetch(&self.inner);
                 Ok(info)
@@ -660,6 +673,14 @@ impl MeshCore {
             std::panic::resume_unwind(panic);
         }
         Ok(())
+    }
+
+    /// Whether a disconnect or another connect came in after the link with
+    /// `generation` was opened: it took the link down, or a disconnect takes
+    /// it down now.
+    fn superseded(&self, generation: u64) -> bool {
+        let connection = lock(&self.inner.connection);
+        connection.generation != generation || connection.link.as_ref().is_some_and(|l| l.leaving)
     }
 
     /// Lets no more commands go out on the link that is up; returns its
@@ -718,10 +739,7 @@ impl MeshCore {
     /// in flight finish, as meshcore_py's `is_connected` while it stops.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        lock(&self.inner.connection)
-            .link
-            .as_ref()
-            .is_some_and(|link| !link.leaving)
+        lock(&self.inner.connection).usable_link(None).is_some()
     }
 
     /// Where the current or last link goes: serial port, `host:port` or the
@@ -1385,8 +1403,9 @@ async fn reconnect(weak: Weak<Inner>, lost: u64, reason: String) {
                 "could not start the session after reconnecting: {err}"
             );
         }
+        // Not a link a disconnect takes down meanwhile, which reports it gone.
         let mut connection = lock(&client.inner.connection);
-        if connection.has_link(generation) {
+        if connection.usable_link(Some(generation)).is_some() {
             connection.report_up(&client.inner.dispatcher, true);
             kick_auto_fetch(&client.inner);
         }

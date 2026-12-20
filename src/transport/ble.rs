@@ -101,6 +101,11 @@ const OWN_SESSION_END_WAIT: Duration = Duration::from_secs(1);
 /// transport is gone (see [`SharedSession`]).
 const SESSION_LINGER: Duration = Duration::from_secs(3);
 
+/// How long a new link waits for BlueZ to take down the one a connect given
+/// up halfway was making: while BlueZ still makes it, it refuses to connect
+/// (`InProgress`), as when another program connects.
+const CANCEL_WAIT: Duration = Duration::from_secs(3);
+
 /// BLE settings.
 #[derive(Clone, PartialEq, Eq)]
 pub struct BleConfig {
@@ -532,37 +537,55 @@ async fn link_drops(device: &Device) -> bool {
 /// a link no program uses (the device then stops advertising), so a link
 /// given up without closing it is taken down this way. It needs the Tokio
 /// runtime to go on running for a moment, which a program that exits right
-/// away does not give it.
-fn disconnect_in_background(device: Device) {
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn(async move {
-            if let Err(err) = device.disconnect().await {
-                log::debug!(target: "meshcore", "BLE disconnect failed: {err}");
-            }
-        });
-    }
+/// away does not give it. The sender of what this returns goes once BlueZ
+/// has answered.
+fn disconnect_in_background(device: Device) -> Option<watch::Receiver<()>> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let (answered, disconnected) = watch::channel(());
+    runtime.spawn(async move {
+        if let Err(err) = device.disconnect().await {
+            log::debug!(target: "meshcore", "BLE disconnect failed: {err}");
+        }
+        drop(answered);
+    });
+    Some(disconnected)
 }
 
 /// Takes down the link a transport is making when connecting is given up
 /// halfway, as when a caller's timeout drops the future: BlueZ would finish
-/// the connection anyway.
-#[derive(Default)]
-struct CancelGuard(Option<Device>);
+/// the connection anyway. The transport's next links wait for that (see
+/// [`CANCEL_WAIT`]).
+struct CancelGuard<'a> {
+    device: Option<Device>,
+    /// Where the transport keeps what tells that BlueZ took the link down.
+    cancelling: &'a Mutex<Option<watch::Receiver<()>>>,
+}
 
-impl CancelGuard {
+impl<'a> CancelGuard<'a> {
+    const fn new(cancelling: &'a Mutex<Option<watch::Receiver<()>>>) -> Self {
+        Self {
+            device: None,
+            cancelling,
+        }
+    }
+
     fn arm(&mut self, device: &Device) {
-        self.0 = Some(device.clone());
+        self.device = Some(device.clone());
     }
 
     fn disarm(&mut self) {
-        self.0 = None;
+        self.device = None;
     }
 }
 
-impl Drop for CancelGuard {
+impl Drop for CancelGuard<'_> {
     fn drop(&mut self) {
-        if let Some(device) = self.0.take() {
-            disconnect_in_background(device);
+        if let Some(device) = self.device.take() {
+            let disconnected = disconnect_in_background(device);
+            *self
+                .cancelling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = disconnected;
         }
     }
 }
@@ -623,6 +646,9 @@ pub struct BleTransport {
     /// The address of the device found first, which the later links go to:
     /// looking for the name again may find another one.
     found: Mutex<Option<Address>>,
+    /// Its sender goes once BlueZ took down the link of the last connect
+    /// given up halfway.
+    cancelling: Mutex<Option<watch::Receiver<()>>>,
 }
 
 impl Clone for BleTransport {
@@ -631,6 +657,7 @@ impl Clone for BleTransport {
             config: self.config.clone(),
             session: Arc::clone(&self.session),
             found: Mutex::default(),
+            cancelling: Mutex::default(),
         }
     }
 }
@@ -651,6 +678,7 @@ impl BleTransport {
             config,
             session: Arc::default(),
             found: Mutex::default(),
+            cancelling: Mutex::default(),
         }
     }
 
@@ -769,6 +797,17 @@ impl Transport for BleTransport {
             let config = &self.config;
             let pin = check_pin(config.pin)?;
             let target = Target::of(config)?;
+            // The one given up before goes first: connecting while BlueZ still
+            // makes its link would fail as if another program connected. Kept
+            // for the next try, should this one be given up meanwhile.
+            let cancelling = self
+                .cancelling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(mut disconnected) = cancelling {
+                let _ = tokio::time::timeout(CANCEL_WAIT, disconnected.changed()).await;
+            }
             let found = *self.found.lock().unwrap_or_else(PoisonError::into_inner);
             let target = found.map_or(target, Target::Address);
             let session = self.session.0.get_or_try_init(Session::new).await?;
@@ -777,7 +816,7 @@ impl Transport for BleTransport {
             *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(device.address());
             log::debug!(target: "meshcore", "connecting to {}", device.address());
             // Armed for a link this call makes, not for one that was there.
-            let mut guard = CancelGuard::default();
+            let mut guard = CancelGuard::new(&self.cancelling);
             let setup = async {
                 let had_link = device.is_connected().await?;
                 if !had_link {
@@ -1006,11 +1045,12 @@ impl Drop for BleWriter {
         if let Some(task) = self.reader_task.take() {
             task.abort();
         }
-        // Dropped without closing, as when the runtime shuts down.
+        // Dropped without closing, as when the runtime shuts down. No link of
+        // this transport comes after a writer that was not closed.
         if let Some(device) = self.device.take()
             && !self.gone.load(Ordering::SeqCst)
         {
-            disconnect_in_background(device);
+            drop(disconnect_in_background(device));
         }
     }
 }

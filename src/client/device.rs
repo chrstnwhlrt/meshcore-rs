@@ -73,9 +73,9 @@ impl MeshCore {
         self.app_start(None, self.default_timeout()).await
     }
 
-    /// `APP_START`, with `link` only on the link of that generation (the one
-    /// a connect or reconnect opened, whose session it starts): on another one
-    /// it fails with [`Error::NotConnected`].
+    /// `APP_START`; with `link`, only on the link of that generation (the one
+    /// a connect or reconnect opened, whose session it starts), so on another
+    /// one it fails with [`Error::NotConnected`].
     pub(crate) async fn app_start(&self, link: Option<u64>, timeout: Duration) -> Result<SelfInfo> {
         let mut turn = self.turn().await;
         turn.link = link;

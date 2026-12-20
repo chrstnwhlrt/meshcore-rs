@@ -52,9 +52,10 @@ links BlueZ still held or a killed program left, another program's link
 the T-LoRa, direct and channel messages both ways, path discovery and
 telemetry. These BLE changes since
 v0.10.15 ran against the stand-in only: later links of a client given a name
-going to the device found first, a clone finding its device anew, and the
-notify sessions of v0.10.24 (refusing a device whose notifications another
-program kept, ending the session of a connect given up halfway). Firmware
+going to the device found first, a clone finding its device anew, the notify
+sessions of v0.10.24 (refusing a device whose notifications another program
+kept, ending the session of a connect given up halfway), and from v0.12.3 the
+next connect waiting until BlueZ took down the link of one given up. Firmware
 1.19.0 has not run on hardware with the library; what it changes was checked
 against its source.
 `examples/check.rs` runs such checks against any device (see Development).
@@ -198,8 +199,10 @@ advertise meanwhile. So call `disconnect` before the program ends; it waits the
 2 s BlueZ takes, and a shorter timeout around it is fine. A client dropped
 without it, or a connect given up or stopped while it opens the link, takes the
 link down in the background, which needs the Tokio runtime to keep running for a
-moment. A link BlueZ reports gone is not taken down again: coming late, that
-would end the next link to the device, such as another program's.
+moment. The client's next connect waits for that: while BlueZ still makes the
+link given up, it refuses to connect, as when another program does. A link
+BlueZ reports gone is not taken down again: coming late, that would end the next
+link to the device, such as another program's.
 
 `meshcore::transport::ble::scan` lists the MeshCore devices in range. Frames go
 one per write (with response) and one per notification; a write that takes

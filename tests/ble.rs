@@ -11,7 +11,7 @@ mod common;
 use std::time::Duration;
 
 use bluez::{ADDRESS, Bluez, NAME, Reaction, Then, answer, logged, run};
-use common::Random;
+use common::{Random, poll_once};
 use meshcore::transport::ble::scan;
 use meshcore::{BleConfig, BleTransport, Error, Event, MeshCore, Options, Subscription};
 use tokio::time::{sleep, timeout};
@@ -73,8 +73,11 @@ async fn wait_until(what: &str, happened: impl Fn() -> bool) {
     assert!(result.is_ok(), "it takes too long: {what}");
 }
 
+/// Waits until the device is free: no link, and no connect under way (one
+/// given up halfway is taken down in the background).
 async fn link_is_down(bluez: &Bluez) {
-    wait_until("the link goes down", || !bluez.connected()).await;
+    let free = || !bluez.connected() && !bluez.connecting();
+    wait_until("the link goes down", free).await;
 }
 
 async fn works(mc: &MeshCore) {
@@ -796,10 +799,14 @@ fn connects_that_are_broken_off_leave_no_link() {
                     mc.disconnect().await.unwrap();
                 }
                 kind => {
-                    let connecting = tokio::spawn({
+                    // started here, so that it comes before the call below
+                    // however late its task runs
+                    let mut connect = Box::pin({
                         let mc = mc.clone();
                         async move { mc.connect().await }
                     });
+                    let _ = poll_once(&mut connect).await;
+                    let connecting = tokio::spawn(connect);
                     sleep(wait).await;
                     match kind {
                         2 => mc.disconnect().await.unwrap(),
