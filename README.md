@@ -19,19 +19,19 @@ and keeps its command names, event types and payload fields.
 
 The library follows meshcore_py 2.3.25 and the companion protocol of firmware
 1.19.0, including paths with 2 and 3 byte hashes per hop. The parser covers
-every response and push code that firmware sends. A parity test runs the same 85
+every response and push code that firmware sends. A parity test runs the same 86
 device frames through meshcore_py and through this library, with channel log
 decryption on, a binary request of each kind waiting for its answer, a sensor's
 push tag bound and four scopes known, and compares the JSON of the resulting
-events; they match except for the deliberate fixes listed below. A second one
-runs 204 cases of commands through both, against stand-ins for a device that
-answer alike (refusing or leaving unanswered the same commands where a case says
-so), and compares the frames they write. In 133 cases they write the same frames
-byte for byte, the random nonce of a neighbours request aside (ten of these
-write none: meshcore_py raises an error, this library refuses the input). The
-other 71 show the differences listed below.
-The size checks assume frames of 176 bytes, which the firmware takes from 1.16
-on; before, it took 172, so there a private message holds at most 159 bytes
+events and the tag, key prefix and scope they carry; they match except for the
+deliberate fixes listed below. A second one runs 204 cases of commands through
+both, against stand-ins for a device that answer alike (refusing or leaving
+unanswered the same commands where a case says so), and compares the frames they
+write. In 133 cases they write the same frames byte for byte, the random nonce
+of a neighbours request aside (ten of these write none: meshcore_py raises an
+error, this library refuses the input). The other 71 show the differences listed
+below. The size checks assume frames of 176 bytes, which the firmware takes from
+1.16 on; before, it took 172, so there a private message holds at most 159 bytes
 (see `MAX_TEXT_LENGTH`).
 
 Serial and TCP are tested end to end against a simulated device on a pseudo
@@ -364,10 +364,10 @@ Some cases meshcore_py does not log at that level get lines of the library's
 own, such as a lost link. A frame or remote answer the library cannot read is
 logged with meshcore_py's error line for it, also where meshcore_py logs
 nothing at that level (it fills in zeros for the missing bytes or skips the
-frame). A status or subscription answer, for which meshcore_py has no such
-line, and a push cut short of a subscription made with `telemetry_subscribe`,
-which it reads with the bytes there are, get one in the form of those
-(`Error parsing binary STATUS response: ...`).
+frame). A status, subscription, regions or owner answer, for which meshcore_py
+has no such line, and a push cut short of a subscription made with
+`telemetry_subscribe`, which it reads with the bytes there are, get one in the
+form of those (`Error parsing binary STATUS response: ...`).
 
 ## Differences from meshcore_py
 
@@ -543,28 +543,31 @@ meshcore_py leaves a gap:
   encrypted part is empty or not a whole number of 16-byte blocks comes
   undecrypted; with decryption on, meshcore_py logs a parse error for it and
   drops the packet.
-- A push too short to read is only logged, and a reply too short to read
-  ends its command with an error (reason `invalid_frame_length`); meshcore_py
-  fills the missing fields of most frames with zeros, or reports a
-  `parse_error` where a missing byte raises an exception. meshcore_py drops a
+- A push too short to read is only logged, and a reply too short to read ends
+  its command with an error (reason `invalid_frame_length`); meshcore_py fills
+  the missing fields of most frames with zeros, or reports a `parse_error` where
+  a missing byte raises an exception. It takes a default flood scope cut short
+  for none set and a signature cut short for a whole one. meshcore_py drops a
   battery reply without its level and a private key reply cut short, so there
   `get_bat` and `export_private_key` run into its timeout. A channel datagram
-  with less data than its length byte announces is such a reply too;
-  meshcore_py reports the bytes there are, with the length byte as `data_len`.
-  A neighbours answer cut short likewise comes only as its raw `BinaryResponse`,
-  and a node discovery answer that ends before 8 bytes of the node's key (the
-  firmware's display needs them too) only as its `ControlData`; meshcore_py
-  reports such an answer with the bytes there are, an empty key included. A
-  subscription answer without the 2 bytes of its expiry ends
-  `req_subscribe_sync` and `telemetry_subscribe` with `invalid_frame_length`
-  (the latter unbinds the push tag), where meshcore_py reads zeros for the
-  missing bytes. A push of a subscription made with
-  `telemetry_subscribe` that ends within the 4 bytes of the node's clock
-  comes only as its raw `BinaryResponse`, where meshcore_py reads the clock
-  from the bytes there are and reports no readings. `get_allowed_repeat_freq`
-  leaves out a last frequency pair that is cut short, and a contact list whose
-  `lastmod` at the end is cut short ends with the `lastmod` 0; meshcore_py
-  fills in zeros for the missing bytes of both.
+  with less data than its length byte announces is such a reply too; meshcore_py
+  reports the bytes there are, with the length byte as `data_len`. A neighbours
+  answer cut short likewise comes only as its raw `BinaryResponse`, and a node
+  discovery answer that ends before 8 bytes of the node's key (the firmware's
+  display needs them too) only as its `ControlData`; meshcore_py reports such an
+  answer with the bytes there are, an empty key included. A subscription answer
+  without the 2 bytes of its expiry ends `req_subscribe_sync` and
+  `telemetry_subscribe` with `invalid_frame_length` (the latter unbinds the push
+  tag), where meshcore_py reads zeros for the missing bytes. An answer that ends
+  within the 4 bytes of the repeater's clock ends `req_regions_sync` and
+  `req_owner_sync` with that error too; meshcore_py reads such regions as empty
+  and raises an `IndexError` for the owner. An MMA answer, or a push of a
+  subscription made with `telemetry_subscribe`, that ends within the node's
+  clock comes only as its raw `BinaryResponse`; meshcore_py reports no series or
+  readings for it (and the push's clock from the bytes there are).
+  `get_allowed_repeat_freq` leaves out a last frequency pair that is cut short,
+  and a contact list whose `lastmod` at the end is cut short ends with the
+  `lastmod` 0; meshcore_py fills in zeros for the missing bytes of both.
 - A trace whose path is no whole number of hops (one another node built; the
   device refuses to send such a path) is read as the firmware sends it: all
   hash bytes, an SNR for each whole hop, then the final SNR. meshcore_py reads
@@ -745,6 +748,8 @@ cargo clippy --all-targets --all-features
 
 - `tests/client.rs` runs the client against a simulated device, all but one test
   on paused time.
+- `tests/connection.rs` has connects, disconnects, lost links and commands come
+  in at random times and checks rules that hold in whatever order they do.
 - `tests/contacts.rs` checks the contact cache against a model of the firmware's
   contact table, with random events and commands.
 - `tests/transports.rs` runs the TCP transport over a local socket and the

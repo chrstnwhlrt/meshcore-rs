@@ -271,6 +271,33 @@ mod tests {
         (StreamWriter::new(port, "serial", reader, sender), events)
     }
 
+    /// A port that gives one frame and then an error, as one that is unplugged.
+    struct Unplugged(bool);
+
+    impl AsyncRead for Unplugged {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if std::mem::replace(&mut self.0, true) {
+                return Poll::Ready(Err(std::io::Error::other("unplugged")));
+            }
+            buf.put_slice(&[0x3e, 1, 0, 0x83]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_reports_the_link_closed_after_its_frames() {
+        let (sender, mut events) = mpsc::channel(4);
+        spawn_stream_reader(Unplugged(false), sender, "serial", None);
+        assert_eq!(events.recv().await, Some(LinkEvent::Frame(vec![0x83])));
+        let closed = LinkEvent::Closed("serial_disconnect".into());
+        assert_eq!(events.recv().await, Some(closed));
+        assert_eq!(events.recv().await, None);
+    }
+
     #[tokio::test]
     async fn frames_are_written_without_flushing() {
         let (mut writer, mut events) = writer_on(|buf| Poll::Ready(Ok(buf.len())));

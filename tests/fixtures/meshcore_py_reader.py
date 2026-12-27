@@ -1,6 +1,7 @@
 """Feeds device frames through meshcore_py's MessageReader and prints one JSON
-line per event, the reference the parity test (tests/parity.rs) compares with.
-Channel log decryption is on, binary requests of every typed kind are
+line per event, the reference the parity test (tests/parity.rs) compares with:
+its type, its payload and those of its attributes that the methods of `Event`
+give (`tag()`, `pubkey_prefix()`, `scope()`). Channel log decryption is on, binary requests of every typed kind are
 pending, a sensor's push tag is bound as telemetry_subscribe binds it (as
 the parity test sends them first), and four scopes are known: #north and
 #south by name, #twin-a and #twin-b with the same key of their own.
@@ -84,7 +85,15 @@ async def main():
             if isinstance(payload, dict):
                 payload = dict(payload)
                 payload.pop("recv_time", None)
-            print(dumps({"type": event.type.value, "payload": payload}))
+            line = {"type": event.type.value, "payload": payload}
+            attributes = {
+                name: event.attributes[name]
+                for name in ("tag", "pubkey_prefix", "scope")
+                if name in event.attributes
+            }
+            if attributes:
+                line["attributes"] = attributes
+            print(dumps(line))
         if not collect.events:
             print(dumps({"type": None}))
 

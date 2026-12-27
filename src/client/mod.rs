@@ -611,14 +611,14 @@ impl MeshCore {
     /// `disconnect` or another `connect` came in meanwhile, which counts then,
     /// also a `disconnect` that waits for the answer to `APP_START`.
     pub async fn connect(&self) -> Result<SelfInfo> {
-        let (before, closed) = self.take_down(None, false);
+        let (before, closed) = self.take_down(None);
         let _ = tokio::time::timeout(CLOSE_WAIT, closed).await;
         let generation = open_link(&Arc::downgrade(&self.inner), before, false).await?;
         match self.app_start(Some(generation), APPSTART_TIMEOUT).await {
             // A disconnect or another connect that came in meanwhile counts
             // and takes the link down itself (a disconnect also when it let
-            // the answer come first, and it stops the automatic fetching too).
-            // A link that dropped after the answer is lost as any other.
+            // the answer come first). A link that dropped after the answer is
+            // lost as any other.
             Ok(_) if self.superseded(generation) => Err(Error::NotConnected),
             Err(err) if self.superseded(generation) => Err(err),
             Ok(info) => {
@@ -626,7 +626,7 @@ impl MeshCore {
                 Ok(info)
             }
             Err(err) => {
-                let (_, closed) = self.take_down(Some(generation), false);
+                let (_, closed) = self.take_down(Some(generation));
                 closed.await;
                 Err(err)
             }
@@ -641,7 +641,8 @@ impl MeshCore {
     /// handing out would be lost. Meanwhile the client is not
     /// [connected](Self::is_connected), those that wait for their turn are not
     /// sent any more, and a link that drops is reported gone with
-    /// `manual_disconnect` too, without reconnecting.
+    /// `manual_disconnect` too, without reconnecting. A `connect` that comes in
+    /// meanwhile takes over at once; the fetching stays stopped.
     ///
     /// The link is down when this returns: a serial port can be opened again,
     /// and a BLE device is free for other apps, for which this waits the 2 s
@@ -653,9 +654,12 @@ impl MeshCore {
     ///
     /// Currently none; kept fallible for transports that may fail closing.
     pub async fn disconnect(&self) -> Result<()> {
+        // Not only once the link is taken down, which a connect may do first.
+        // A message it is fetching still comes.
+        self.stop_auto_message_fetching();
         let in_use = self.leave_link();
         let Some(generation) = in_use.filter(|_| self.inner.cmd_lock.try_lock().is_err()) else {
-            let (_, closed) = self.take_down(None, true);
+            let (_, closed) = self.take_down(None);
             closed.await;
             return Ok(());
         };
@@ -664,7 +668,7 @@ impl MeshCore {
         let task = tokio::spawn(async move {
             let in_flight = client.inner.cmd_lock.lock();
             let _ = tokio::time::timeout(LAST_REPLY_WAIT, in_flight).await;
-            let (_, closed) = client.take_down(Some(generation), true);
+            let (_, closed) = client.take_down(Some(generation));
             closed.await;
         });
         if let Err(err) = task.await
@@ -697,24 +701,12 @@ impl MeshCore {
     /// the client was not connected or disconnected since that generation's
     /// link was opened. Returns the generation from then on and what waits
     /// until the link is closed, and 5 s at most for what was to end before.
-    fn take_down(
-        &self,
-        opened: Option<u64>,
-        stop_fetching: bool,
-    ) -> (u64, impl Future<Output = ()> + use<>) {
+    fn take_down(&self, opened: Option<u64>) -> (u64, impl Future<Output = ()> + use<>) {
         let mut connection = lock(&self.inner.connection);
         let mut closing = None;
         if opened.is_none_or(|generation| generation == connection.generation) {
-            {
-                // The automatic contact update is a setting and stays, as in
-                // meshcore_py.
-                let mut background = lock(&self.inner.background);
-                if stop_fetching {
-                    background.auto_fetch = None;
-                }
-                if let Some(task) = background.reconnect.take() {
-                    task.abort();
-                }
+            if let Some(task) = lock(&self.inner.background).reconnect.take() {
+                task.abort();
             }
             connection.generation += 1;
             self.inner.dispatcher.set_link(0);
@@ -1636,6 +1628,31 @@ mod tests {
             self.0 = None;
             Box::pin(async {})
         }
+    }
+
+    #[test]
+    fn failures_are_logged_with_the_payload_of_meshcore_py() {
+        let not_found = "{'error_code': 2, 'code_string': 'ERR_CODE_NOT_FOUND'}";
+        let no_event = "{'reason': 'no_event_received'}";
+        for (code, payload) in [(2, not_found), (42, "{'error_code': 42}")] {
+            let err = Error::Device(crate::ErrorCode::from_code(code));
+            assert_eq!(python_payload(&err), payload);
+        }
+        // an error reply without its code, one that could not be read
+        let cut_short = "invalid_frame_length";
+        let without_code = error_from_info(ErrorInfo {
+            code: None,
+            reason: None,
+            packet_type: None,
+        });
+        assert_eq!(python_payload(&without_code), "{}");
+        let unreadable = error_from_info(ErrorInfo::unreadable(6, cut_short));
+        assert_eq!(
+            python_payload(&unreadable),
+            "{'reason': 'invalid_frame_length'}"
+        );
+        assert_eq!(python_payload(&Error::Timeout), no_event);
+        assert_eq!(python_payload(&Error::ConnectionLost), no_event);
     }
 
     #[tokio::test(start_paused = true)]

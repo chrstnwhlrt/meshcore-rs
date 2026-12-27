@@ -410,6 +410,9 @@ mod tests {
             assert_eq!(ContactType::from_code(code).code(), code);
         }
         assert_eq!(ContactType::from_code(4), ContactType::Sensor);
+        // meshcore_py's CONTACT_TYPENAMES
+        let names = [0, 1, 2, 3, 4, 9].map(|code| ContactType::from_code(code).short_name());
+        assert_eq!(names, ["NONE", "CLI", "REP", "ROOM", "SENS", "UNK"]);
     }
 
     #[test]
@@ -419,8 +422,6 @@ mod tests {
         assert_eq!(contact.name_raw[..4], *b"Rep\0");
         assert_eq!(contact.name_field(), contact.name_raw);
         assert_eq!(contact.out_path_hex(), "");
-        assert_eq!(contact.contact_type.short_name(), "REP");
-        assert_eq!(ContactType::Other(9).short_name(), "UNK");
     }
 
     #[test]

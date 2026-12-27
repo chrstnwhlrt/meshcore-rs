@@ -248,12 +248,21 @@ pub struct FreqRange {
 }
 
 /// The default flood scope (`RESP_CODE_DEFAULT_FLOOD_SCOPE`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DefaultFloodScope {
     /// The scope's name, e.g. `#hamburg`.
     pub name: String,
     /// The scope's transport key.
     pub key: [u8; 16],
+}
+
+impl fmt::Debug for DefaultFloodScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DefaultFloodScope")
+            .field("name", &self.name)
+            .field("key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The path an advert arrived over (`RESP_CODE_ADVERT_PATH`).
@@ -379,6 +388,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unused_channel_slot_has_no_name_and_no_secret() {
+        let mut channel = ChannelInfo {
+            channel_idx: 5,
+            channel_name: String::new(),
+            channel_secret: [0; 16],
+        };
+        assert!(channel.is_empty());
+        channel.channel_secret[15] = 1;
+        assert!(!channel.is_empty());
+        channel.channel_secret = [0; 16];
+        channel.channel_name = "x".into();
+        assert!(!channel.is_empty());
+    }
+
+    #[test]
     fn telemetry_mode_byte() {
         let params = OtherParams {
             telemetry_mode_base: 2,
@@ -400,6 +424,12 @@ mod tests {
         };
         assert!(!format!("{channel:?}").contains("187"));
         assert!(!format!("{channel:?}").contains("bb"));
+        let scope = DefaultFloodScope {
+            name: "$north".into(),
+            key: [0xbb; 16],
+        };
+        assert!(format!("{scope:?}").contains("$north"));
+        assert!(!format!("{scope:?}").contains("187"));
         let device = DeviceInfo {
             fw_ver: 14,
             max_contacts: Some(350),

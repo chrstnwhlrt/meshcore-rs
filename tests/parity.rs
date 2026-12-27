@@ -2,13 +2,14 @@
 //! frames of every packet type) must give the events meshcore_py gives for them
 //! (`tests/fixtures/meshcore_py.jsonl`, recorded with `meshcore_py_reader.py`),
 //! serialized with the `serde` feature: same event types, keys, key order and
-//! values.
+//! values. The methods of [`Event`] that stand for attributes of meshcore_py's
+//! events have to give the same too.
 
 #![cfg(feature = "serde")]
 
 mod common;
 
-use meshcore::{BinaryReqType, Event, Options, PublicKey, RequestOptions};
+use meshcore::{BinaryReqType, Event, EventKind, Options, PublicKey, RequestOptions};
 
 /// Where this library deliberately differs from meshcore_py, as
 /// (meshcore_py's text, this library's text).
@@ -32,7 +33,7 @@ const DEVIATIONS: &[(&str, &str)] = &[
 /// cut short before the end of its clock, which meshcore_py reads with the
 /// bytes there are (the library logs it as unreadable).
 const NOT_DISPATCHED: &[&str] = &[
-    r#"{"type":"pushed_telemetry","payload":{"tag":"f00000a1","pubkey_pre":"111111111111","timestamp":513,"lpp":[]}}"#,
+    r#"{"type":"pushed_telemetry","payload":{"tag":"f00000a1","pubkey_pre":"111111111111","timestamp":513,"lpp":[]},"attributes":{"tag":"f00000a1"}}"#,
 ];
 
 #[test]
@@ -84,6 +85,29 @@ fn return_values_serialize_like_meshcore_py() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn fetched_messages_serialize_as_their_events() {
+    let sent = std::sync::atomic::AtomicUsize::new(0);
+    let private = [&[7][..], &[0x11; 6], &[0xff, 0, 1, 0, 0, 0], b"hello"].concat();
+    let channel = [&[8, 1, 2, 0, 1, 0, 0, 0][..], b"bob: hi"].concat();
+    let (mc, _device) = common::client(Options::default(), move |cmd| match cmd[0] {
+        10 => {
+            let next = sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![[&private, &channel][next].clone()]
+        }
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    for kind in ["PRIV", "CHAN"] {
+        let message = mc.get_msg().await.unwrap().unwrap();
+        let json = serde_json::to_string(&message).unwrap();
+        let event = events.recv().await.unwrap();
+        assert_eq!(json, serde_json::to_string(&event).unwrap());
+        assert!(json.starts_with(&format!(r#"{{"type":"{kind}""#)), "{json}");
+    }
+}
+
 #[test]
 fn connection_events_serialize_like_meshcore_py() {
     let json = |event: Event| serde_json::to_string(&event).unwrap();
@@ -94,6 +118,8 @@ fn connection_events_serialize_like_meshcore_py() {
     let disconnected = |reason: &str| Event::Disconnected {
         reason: reason.into(),
     };
+    assert_eq!(connected(false).kind().as_str(), "connected");
+    assert_eq!(disconnected("").kind().as_str(), "disconnected");
     // connection_manager.py: connect(), _attempt_reconnect(), disconnect(),
     // handle_disconnect()
     assert_eq!(
@@ -116,6 +142,22 @@ fn connection_events_serialize_like_meshcore_py() {
         json(disconnected("tcp_disconnect")),
         r#"{"reason":"tcp_disconnect","reconnect_failed":false}"#
     );
+}
+
+#[test]
+fn events_meshcore_py_lacks_serialize_too() {
+    let start = Event::ContactsStart { count: 3 };
+    let unknown = Event::Unknown {
+        code: 0x7f,
+        data: vec![1, 0xab],
+    };
+    for (event, kind, json) in [
+        (start, "contacts_start", r#"{"count":3}"#),
+        (unknown, "unknown", r#"{"code":127,"data":"01ab"}"#),
+    ] {
+        assert_eq!(event.kind().as_str(), kind);
+        assert_eq!(serde_json::to_string(&event).unwrap(), json);
+    }
 }
 
 #[test]
@@ -146,6 +188,42 @@ fn unreadable_replies_serialize_like_meshcore_py() {
         json(27, "invalid_frame_length"),
         r#"{"reason":"invalid_frame_length","packet_type":27}"#
     );
+}
+
+/// The attributes of the event as the fixture has them, or nothing without
+/// any: the tag (a trace's as a number), the key prefix and the scope.
+fn attributes(event: &Event, payload: &str) -> String {
+    let mut attributes = Vec::new();
+    if let Some(tag) = event.tag() {
+        attributes.push(match event {
+            Event::TraceData(_) => format!(r#""tag":{tag}"#),
+            _ => format!(r#""tag":"{}""#, meshcore::hex::encode(tag.to_le_bytes())),
+        });
+    }
+    if let Some(prefix) = event.pubkey_prefix().map(meshcore::hex::encode) {
+        // meshcore_py gives the key of these under other names or not at all
+        if matches!(
+            event.kind(),
+            EventKind::PushedTelemetry
+                | EventKind::PathResponse
+                | EventKind::NextContact
+                | EventKind::NewContact
+                | EventKind::Advertisement
+                | EventKind::PathUpdate
+                | EventKind::ContactDeleted
+        ) {
+            assert!(payload.contains(&format!(r#":"{prefix}"#)), "{event:?}");
+        } else {
+            attributes.push(format!(r#""pubkey_prefix":"{prefix}""#));
+        }
+    }
+    if let Some(scope) = event.scope() {
+        attributes.push(format!(r#""scope":"{scope}""#));
+    }
+    if attributes.is_empty() {
+        return String::new();
+    }
+    format!(r#","attributes":{{{}}}"#, attributes.join(","))
 }
 
 /// Removes the receive time, which is the time of the run.
@@ -241,8 +319,9 @@ async fn events_serialize_like_meshcore_py() {
                 event => {
                     let kind = serde_json::to_string(event.kind().as_str()).unwrap();
                     let payload = serde_json::to_string(&event).unwrap();
+                    let attributes = attributes(&event, &payload);
                     actual.push(without_recv_time(&format!(
-                        r#"{{"type":{kind},"payload":{payload}}}"#
+                        r#"{{"type":{kind},"payload":{payload}{attributes}}}"#
                     )));
                     produced = true;
                 }

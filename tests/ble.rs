@@ -127,6 +127,8 @@ fn a_scan_lists_the_companions_in_range() {
         let scanning = tokio::spawn(scan(Duration::from_secs(1)));
         sleep(millis(300)).await;
         bluez.add_device("AA:BB:CC:DD:EE:04", "MeshCore-Later", Some(-90), false);
+        // heard again: listed once, with the signal strength of the last time
+        bluez.hear(-60);
         let mut found: Vec<_> = scanning
             .await
             .unwrap()
@@ -141,7 +143,7 @@ fn a_scan_lists_the_companions_in_range() {
             [
                 device("01", "MeshCore-Connected", None),
                 device("04", "MeshCore-Later", Some(-90)),
-                device("FF", NAME, Some(-50)),
+                device("FF", NAME, Some(-60)),
             ]
         );
     });
@@ -290,6 +292,14 @@ fn a_companion_is_paired_with_its_pin() {
             lines[0].starts_with("ERROR:BLE pairing failed: "),
             "{lines:?}"
         );
+        // one that ends for another reason says nothing about the PIN
+        let timeout = "org.bluez.Error.AuthenticationTimeout";
+        bluez.script(|script| script.pairing_fails = Some(timeout));
+        let result = with_pin(123_456).connect().await;
+        assert!(matches!(result, Err(Error::Ble(_))), "{result:?}");
+        assert!(!bluez.paired() && !bluez.connected());
+        bluez.script(|script| script.pairing_fails = None);
+        assert_eq!(logged().len(), 1);
         let mc = with_pin(123_456);
         mc.connect().await.unwrap();
         assert!(bluez.paired());
@@ -721,6 +731,33 @@ fn a_write_that_does_not_end_takes_the_link_down() {
             // meshcore_py's line, with the seconds as a float
             let lines = logged();
             assert_eq!(lines[0], "WARN:BLE write timed out after 0.3s", "{lines:?}");
+        },
+    );
+}
+
+#[test]
+fn a_write_the_companion_refuses_takes_the_link_down() {
+    run(
+        a_write_the_companion_refuses_takes_the_link_down,
+        async |bluez| {
+            let mc = connected().await;
+            let mut events = mc.subscribe();
+            bluez.on_write(|_| Reaction::new(vec![], Then::Refuse));
+            logged();
+            let result = mc.get_time().await;
+            assert!(matches!(result, Err(Error::Ble(_))), "{result:?}");
+            let reason = disconnected(&mut events).await;
+            assert!(reason.starts_with("ble_write_failed: "), "{reason}");
+            link_is_down(&bluez).await;
+            let lines = logged();
+            assert!(lines[0].starts_with("WARN:BLE write failed: "), "{lines:?}");
+            // as does the session start over a new link
+            assert!(matches!(mc.connect().await, Err(Error::Ble(_))));
+            // a command without a reply did not go out either
+            bluez.on_write(answer);
+            mc.connect().await.unwrap();
+            bluez.on_write(|_| Reaction::new(vec![], Then::Refuse));
+            assert!(matches!(mc.reboot().await, Err(Error::Ble(_))));
         },
     );
 }

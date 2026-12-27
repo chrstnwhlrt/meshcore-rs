@@ -121,10 +121,10 @@ pub enum Error {
     /// The device reported a refused login (a node that does not answer a wrong
     /// password ends in [`Error::Timeout`]).
     LoginFailed,
-    /// A reply, or a node's answer to a subscription, could not be read: it
-    /// was cut short (`invalid_frame_length`; an error reply without its code
-    /// says so in words), or reports statistics of a type this library does
-    /// not know (`unknown_stats_type`).
+    /// A reply, or a node's answer to a subscription or about its regions or
+    /// owner, could not be read: it was cut short (`invalid_frame_length`; an
+    /// error reply without its code says so in words), or reports statistics
+    /// of a type this library does not know (`unknown_stats_type`).
     Protocol(String),
     /// An argument was rejected before anything was sent (data too long to
     /// sign only after [`MeshCore::sign_start`](crate::MeshCore::sign_start),
@@ -226,8 +226,56 @@ mod tests {
             assert_eq!(ErrorCode::from_code(code).code(), code);
         }
         assert_eq!(ErrorCode::from_code(6), ErrorCode::IllegalArg);
+        // meshcore_py's ErrorMessages
+        let names = (1..=6).map(|code| ErrorCode::from_code(code).name().unwrap());
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [
+                "ERR_CODE_UNSUPPORTED_CMD",
+                "ERR_CODE_NOT_FOUND",
+                "ERR_CODE_TABLE_FULL",
+                "ERR_CODE_BAD_STATE",
+                "ERR_CODE_FILE_IO_ERROR",
+                "ERR_CODE_ILLEGAL_ARG",
+            ]
+        );
         assert_eq!(ErrorCode::IllegalArg.as_str(), "ERR_CODE_ILLEGAL_ARG");
         assert_eq!(ErrorCode::from_code(42).name(), None);
+        assert_eq!(
+            ErrorCode::from_code(42).to_string(),
+            "42 (ERR_CODE_UNKNOWN)"
+        );
+    }
+
+    #[test]
+    fn errors_say_what_happened_and_hand_on_their_cause() {
+        use std::error::Error as _;
+        let io = Error::from(std::io::Error::other("unplugged"));
+        assert_eq!(io.to_string(), "I/O error: unplugged");
+        assert_eq!(io.source().unwrap().to_string(), "unplugged");
+        let kind = tokio_serial::ErrorKind::NoDevice;
+        let serial = Error::from(tokio_serial::Error::new(kind, "no such port"));
+        assert_eq!(serial.to_string(), "serial port error: no such port");
+        assert_eq!(serial.source().unwrap().to_string(), "no such port");
+        for (err, text) in [
+            (
+                Error::DeviceNotFound("none in range".into()),
+                "device not found: none in range",
+            ),
+            (Error::NotConnected, "not connected"),
+            (Error::ConnectionLost, "connection lost"),
+            (Error::Timeout, "timed out"),
+            (Error::Disabled, "feature disabled on the device"),
+            (Error::LoginFailed, "login failed"),
+            (
+                Error::protocol("invalid_frame_length"),
+                "protocol error: invalid_frame_length",
+            ),
+            (Error::invalid("too long"), "invalid argument: too long"),
+        ] {
+            assert_eq!(err.to_string(), text);
+            assert!(err.source().is_none());
+        }
     }
 
     #[test]

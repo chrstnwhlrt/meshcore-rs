@@ -133,6 +133,11 @@ mod tests {
         assert_eq!(decoder.feed(&frame[..4]), Vec::<Vec<u8>>::new());
         assert_eq!(decoder.feed(&frame[4..]), vec![b"hello".to_vec()]);
         assert_eq!(decoder.buffered(), 0);
+        // a partial frame dropped does not take the next one with it
+        decoder.feed(&frame[..4]);
+        assert_eq!(decoder.buffered(), 4);
+        decoder.clear();
+        assert_eq!(decoder.feed(&frame), vec![b"hello".to_vec()]);
     }
 
     #[test]

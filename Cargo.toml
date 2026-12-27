@@ -2,9 +2,9 @@
 name = "meshcore"
 version = "0.12.3"
 edition = "2024"
-# The newest versions of aes (0.9.4) and, with the ble feature, uuid (1.29.3)
-# need Rust 1.89. With edition 2024 Cargo resolves dependencies against this
-# value, so it has to be at least what the newest dependency versions require.
+# The newest versions of aes and, with the ble feature, uuid need Rust 1.89.
+# With edition 2024 Cargo resolves dependencies against this value, so it has to
+# be at least what the newest dependency versions require.
 rust-version = "1.89"
 authors = ["Christian Wohlert <christian667@gmail.com>"]
 description = "A Rust client library for MeshCore companion radios (serial, TCP and BLE)"

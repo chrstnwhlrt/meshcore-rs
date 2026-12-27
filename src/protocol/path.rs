@@ -216,6 +216,8 @@ mod tests {
         assert_eq!(PathLen::NONE.hops_or_minus_one(), -1);
         assert_eq!(PathLen::NONE.hash_mode_or_minus_one(), -1);
         assert_eq!(PathLen::NONE.byte_len(), 0);
+        assert_eq!(format!("{len:?}"), "PathLen(3 hops x 2 B)");
+        assert_eq!(format!("{:?}", PathLen::NONE), "PathLen(none)");
     }
 
     #[test]
@@ -273,5 +275,6 @@ mod tests {
             split_hops(&[1, 2, 3, 4], len),
             vec![&[1, 2][..], &[3, 4][..]]
         );
+        assert_eq!(split_hops(&[], PathLen::NONE), Vec::<&[u8]>::new());
     }
 }

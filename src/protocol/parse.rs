@@ -115,7 +115,7 @@ pub(crate) fn device_info(data: &[u8]) -> Result<DeviceInfo> {
         info.repeat = r.opt_u8().map(|b| b != 0);
     }
     if fw_ver >= 10 {
-        info.path_hash_mode = r.opt_u8();
+        info.path_hash_mode = Some(r.u8()?);
     }
     Ok(info)
 }
@@ -524,7 +524,7 @@ pub(crate) fn repeat_freqs(data: &[u8]) -> Vec<FreqRange> {
 /// The default flood scope: a 31-byte name field and a 16-byte key, or
 /// nothing when no scope is set.
 pub(crate) fn default_flood_scope(data: &[u8]) -> Result<Option<DefaultFloodScope>> {
-    if data.len() < 47 {
+    if data.is_empty() {
         return Ok(None);
     }
     let mut r = ByteReader::new(data);
@@ -587,16 +587,17 @@ pub(crate) fn acl(data: &[u8]) -> Vec<AclEntry> {
 
 /// A min/max/average answer: the sensor's clock (4 bytes), then the series,
 /// which meshcore_py reads from offset 4 too.
-pub(crate) fn mma(data: &[u8], pubkey_prefix: [u8; 6], tag: u32) -> MmaResponse {
-    let timestamp = ByteReader::new(data).opt_u32();
-    let (entries, undecoded) = parse_mma(data.get(4..).unwrap_or_default());
-    MmaResponse {
+pub(crate) fn mma(data: &[u8], pubkey_prefix: [u8; 6], tag: u32) -> Result<MmaResponse> {
+    let mut r = ByteReader::new(data);
+    let timestamp = Some(r.u32()?);
+    let (entries, undecoded) = parse_mma(r.rest());
+    Ok(MmaResponse {
         pubkey_prefix,
         tag,
         timestamp,
         entries,
         undecoded,
-    }
+    })
 }
 
 /// A neighbours answer: total count, count in this answer, then per
@@ -729,6 +730,15 @@ mod tests {
         assert_eq!(info.ver.as_deref(), Some("v1.18.0"));
         assert_eq!(info.repeat, Some(true));
         assert_eq!(info.path_hash_mode, Some(2));
+        // the firmware always sends the mode from code 10 on: without it the
+        // reply is cut short, and mode 0 would be a guess
+        for missing in 1..=2 {
+            assert!(device_info(&data[..data.len() - missing]).is_err());
+        }
+        // up to code 9 there is none
+        data[0] = 9;
+        let info = device_info(&data[..data.len() - 1]).unwrap();
+        assert_eq!((info.repeat, info.path_hash_mode), (Some(true), None));
     }
 
     #[test]
@@ -903,13 +913,11 @@ mod tests {
     fn mma_series_start_after_the_clock() {
         let mut data = 1000u32.to_le_bytes().to_vec();
         data.extend([1, 103, 0, 200, 0, 255, 0, 221]);
-        let answer = mma(&data, [1; 6], 9);
+        let answer = mma(&data, [1; 6], 9).unwrap();
         assert_eq!(answer.timestamp, Some(1000));
         assert_eq!(answer.entries.len(), 1);
-        // a clock cut short: no series either
-        let answer = mma(&[1, 103], [1; 6], 9);
-        assert_eq!((answer.timestamp, answer.entries.len()), (None, 0));
-        assert_eq!(answer.undecoded, Vec::<u8>::new());
+        // a clock cut short says nothing about the series
+        assert!(mma(&[1, 103], [1; 6], 9).is_err());
     }
 
     #[test]
@@ -965,6 +973,10 @@ mod tests {
         let scope = default_flood_scope(&data).unwrap().unwrap();
         assert_eq!(scope.name, "#ham");
         assert_eq!(scope.key, [5; 16]);
+        // one cut short is not one that is not set
+        for len in [1, 31, 46] {
+            assert!(default_flood_scope(&data[..len]).is_err());
+        }
     }
 
     #[test]

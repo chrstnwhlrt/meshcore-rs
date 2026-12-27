@@ -269,3 +269,29 @@ pub struct AdvertInfo {
     /// The node's name, when present.
     pub adv_name: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_and_payload_types_have_meshcore_py_names() {
+        // its ROUTE_TYPENAMES and PAYLOAD_TYPENAMES
+        let routes = [0, 1, 2, 3].map(|bits| {
+            let route = RouteType::from_bits(bits);
+            assert_eq!(route.bits(), bits);
+            route.name()
+        });
+        assert_eq!(routes, ["TC_FLOOD", "FLOOD", "DIRECT", "TC_DIRECT"]);
+        let payloads: Vec<_> = (0..16)
+            .map(|bits| {
+                let payload = PayloadType::from_bits(bits);
+                assert_eq!(payload.bits(), bits);
+                payload.name()
+            })
+            .collect();
+        let names = "REQ RESPONSE TEXT_MSG ACK ADVERT GRP_TXT GRP_DATA ANON_REQ PATH TRACE \
+                     MULTIPART CONTROL UNK UNK UNK UNK";
+        assert_eq!(payloads.join(" "), names);
+    }
+}

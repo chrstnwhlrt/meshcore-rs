@@ -1,5 +1,6 @@
 //! Messaging commands, logins, path discovery, traces and flood scopes.
 
+use std::fmt;
 use std::time::Duration;
 
 use super::binary::RequestOptions;
@@ -98,7 +99,7 @@ impl Default for RetryOptions {
 }
 
 /// A flood scope for [`MeshCore::set_flood_scope`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FloodScope {
     /// Back to the default scope.
     Default,
@@ -109,6 +110,18 @@ pub enum FloodScope {
     Name(String),
     /// A raw scope key.
     Key([u8; 16]),
+}
+
+impl fmt::Debug for FloodScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::Unscoped => f.write_str("Unscoped"),
+            Self::Name(name) => f.debug_tuple("Name").field(name).finish(),
+            // unlike one made from a name, it may be secret
+            Self::Key(_) => f.write_str("Key(<redacted>)"),
+        }
+    }
 }
 
 impl FloodScope {
@@ -408,8 +421,6 @@ impl MeshCore {
                 .send_msg(dst.clone(), text, Some(timestamp), attempt)
                 .await
             {
-                // A text that does not fit will not fit on the next attempt.
-                Err(err @ Error::InvalidArgument(_)) => return Err(err),
                 Err(err) => {
                     log::debug!(target: "meshcore", "could not send the message: {err}");
                     log::error!(
@@ -860,6 +871,8 @@ mod tests {
         let parsed = [
             ("23,5f,3a", Some((vec![0x23, 0x5f, 0x3a], 0))),
             ("2301,5f02", Some((vec![0x23, 1, 0x5f, 2], 1))),
+            ("01020304,05060708", Some((vec![1, 2, 3, 4, 5, 6, 7, 8], 2))),
+            ("0102030405060708", Some((vec![1, 2, 3, 4, 5, 6, 7, 8], 3))),
             ("23,5f,", Some((vec![0x23, 0x5f], 0))),
             ("23,,5f", Some((vec![0x23], 0))),
             (" 23, 5f", Some((vec![0x23, 0x5f], 0))),
@@ -887,6 +900,13 @@ mod tests {
         assert_eq!(
             FloodScope::key_for_name("test"),
             FloodScope::key_for_name("#test")
+        );
+        // a key of its own may be secret
+        assert_eq!(format!("{:?}", FloodScope::Key([7; 16])), "Key(<redacted>)");
+        let name = FloodScope::Name("#test".into());
+        assert_eq!(
+            format!("{:?}", [name, FloodScope::Default, FloodScope::Unscoped]),
+            "[Name(\"#test\"), Default, Unscoped]"
         );
     }
 

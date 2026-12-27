@@ -68,6 +68,9 @@ pub enum Then {
     Drop,
     /// The companion does not confirm it.
     Nothing,
+    /// The companion refuses it, as it does over a link it takes for not
+    /// paired.
+    Refuse,
 }
 
 /// What the companion does with the frames that are written to it.
@@ -86,6 +89,8 @@ pub struct Script {
     pub forgot_pairing: Option<&'static str>,
     pub disconnect_takes: Duration,
     pub pin: u32,
+    /// The error pairing ends with, whatever the PIN.
+    pub pairing_fails: Option<&'static str>,
     /// Whether a scan hears the companion once it was removed.
     pub heard: bool,
     /// Another program has the notifications for itself.
@@ -288,6 +293,7 @@ impl Bluez {
                 forgot_pairing: None,
                 disconnect_takes: Duration::from_millis(10),
                 pin: 123_456,
+                pairing_fails: None,
                 heard: true,
                 notify_acquired: false,
                 has_uart: true,
@@ -398,6 +404,13 @@ impl Bluez {
         let mut state = self.state();
         state.fail_write();
         self.link_gone(&mut state);
+    }
+
+    /// The companion is heard with another signal strength.
+    pub fn hear(&self, rssi: i16) {
+        let value = Value::I16(rssi);
+        self.state()
+            .set(&self.0.bus, DEVICE, DEVICE_1, "RSSI", value);
     }
 
     /// The companion sends a frame.
@@ -611,11 +624,14 @@ impl Bluez {
     fn pair(&self, call: Call) {
         let bluez = self.clone();
         tokio::spawn(async move {
-            let (agent, pin) = {
+            let (agent, pin, fails) = {
                 let state = bluez.state();
                 let agent = state.agents.get(&call.program.name).cloned();
-                (agent, state.script.pin)
+                (agent, state.script.pin, state.script.pairing_fails)
             };
+            if let Some(error) = fails {
+                return call.fail(error, "Pairing failed");
+            }
             let mut given = None;
             if let Some((program, path)) = agent {
                 let body = Body::default().path(DEVICE);
@@ -736,6 +752,11 @@ impl Bluez {
                 state.writing = None;
             }
             Then::Nothing => {}
+            Then::Refuse => {
+                if let Some(call) = state.writing.take() {
+                    call.fail("org.bluez.Error.NotPermitted", "Not paired");
+                }
+            }
         }
     }
 }

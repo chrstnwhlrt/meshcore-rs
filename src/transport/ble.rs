@@ -438,6 +438,12 @@ fn link_dropped(err: &Error) -> bool {
     )
 }
 
+/// Whether connecting that failed after `took` failed because the device is
+/// not there.
+fn nobody_there(err: &Error, took: Duration) -> bool {
+    link_dropped(err) && took > DROP_TIME
+}
+
 /// Connects, or keeps the link BlueZ already has. A new link may drop without
 /// the device being at fault, as right after another one to it went down, so
 /// this tries a few times.
@@ -464,7 +470,7 @@ async fn connect_once(device: &Device) -> Result<()> {
         Err(Error::Ble(err)) if err.kind == ErrorKind::InProgress => {
             Err(in_use(device, "connecting"))
         }
-        Err(err) if link_dropped(&err) && start.elapsed() > DROP_TIME => Err(Error::Timeout),
+        Err(err) if nobody_there(&err, start.elapsed()) => Err(Error::Timeout),
         result => result,
     }
 }
@@ -1115,6 +1121,12 @@ mod tests {
         }
         assert!(!tell(ErrorKind::Failed, "le-connection-busy"));
         assert!(!link_dropped(&Error::Timeout));
+        // BlueZ gives up on a device that is not there in the same words
+        let dropped = Error::Ble(error(ErrorKind::Failed, LINK_DROPPED[0]));
+        assert!(!nobody_there(&dropped, DROP_TIME));
+        assert!(nobody_there(&dropped, Duration::from_secs(40)));
+        let busy = Error::Ble(error(ErrorKind::Failed, "le-connection-busy"));
+        assert!(!nobody_there(&busy, Duration::from_secs(40)));
     }
 
     #[test]

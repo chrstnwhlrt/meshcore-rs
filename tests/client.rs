@@ -801,6 +801,29 @@ async fn reboot_does_not_wait_for_an_answer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_single_setter_reads_the_settings_first_when_none_are_held() {
+    // as after a factory reset, over a link that stayed up
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        38 | 51 => vec![ok()],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let held = mc.self_info().unwrap().other_params();
+    let token = mc.request_factory_reset();
+    mc.confirm_factory_reset(&token).await.unwrap();
+    assert_eq!(mc.self_info(), None);
+    mc.set_multi_acks(2).await.unwrap();
+    let codes: Vec<u8> = device.commands().iter().map(|cmd| cmd[0]).collect();
+    assert_eq!(codes, [1, 51, 1, 38]);
+    // the others go back as the device reports them
+    let manual = u8::from(held.manual_add_contacts);
+    let modes = held.telemetry_mode_byte();
+    let written = &device.commands_with(38)[0];
+    assert_eq!(written[..], [38, manual, modes, held.adv_loc_policy, 2]);
+    assert_eq!(mc.self_info().unwrap().multi_acks, 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_command_the_link_drops_with_counts_as_sent() {
     // over BLE the device restarts before it confirms the write
     let (mc, device) = client(Options::default(), |_| vec![]);
@@ -845,6 +868,37 @@ async fn replies_that_cannot_be_read_end_their_command_with_a_reason() {
     assert_eq!(reason(mc.get_time().await), "invalid_frame_length");
     assert_eq!(reason(mc.get_stats_core().await), "unknown_stats_type: 9");
     assert_eq!(reason(mc.get_bat().await), "error reply without a code");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_lacks_what_is_always_sent_is_an_error() {
+    // meshcore_py takes the scope for unset, the signature for a whole one and
+    // the regions for empty (and raises an error for the owner)
+    let (mc, _device) = client(Options::default(), |cmd| match cmd[0] {
+        30 => vec![err(2)],
+        33 => vec![[&[19u8, 0][..], &8192u32.to_le_bytes()].concat()],
+        34 => vec![ok()],
+        35 => vec![[&[20u8][..], &[0x5a; 63]].concat()],
+        // ends within the repeater's clock
+        57 => vec![
+            sent_frame(false, 0x77, 1000),
+            binary_response(0x77, &[1, 2, 3]),
+        ],
+        // without the last byte of the key
+        64 => vec![[&[28u8][..], &[b'#'; 46]].concat()],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let cut_short = "invalid_frame_length";
+    let options = RequestOptions::default();
+    let started = tokio::time::Instant::now();
+    assert_eq!(reason(mc.get_default_flood_scope().await), cut_short);
+    assert_eq!(reason(mc.sign(b"data", 120, None).await), cut_short);
+    let regions = mc.req_regions_sync(&key(), options).await;
+    assert_eq!(reason(regions), cut_short);
+    assert_eq!(reason(mc.req_owner_sync(&key(), options).await), cut_short);
+    // at once, not at a timeout
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1090,6 +1144,12 @@ async fn paths_the_length_byte_cannot_describe_are_refused() {
             .await
             .map(drop)
     ));
+    // more hops than a byte counts
+    assert!(refused(
+        mc.change_contact_path(&contact, &[7; 256], Some(0))
+            .await
+            .map(drop)
+    ));
     let reason = mc.change_contact_path(&contact, &[1, 2], Some(3)).await;
     assert!(
         matches!(&reason, Err(Error::InvalidArgument(reason)) if reason == "hash mode 3, at most 2"),
@@ -1115,7 +1175,10 @@ async fn paths_the_length_byte_cannot_describe_are_refused() {
     assert!(refused(
         mc.send_channel_data(1, 1, &[1], Some(&[1, 2, 3]), 1).await
     ));
-    assert!(refused(mc.send_raw_data(&[1, 2, 3, 4], &[7; 64], 0).await));
+    for hops in [64, 256] {
+        let path = vec![7; hops];
+        assert!(refused(mc.send_raw_data(&[1, 2, 3, 4], &path, 0).await));
+    }
     let reserved = |result: meshcore::Result<()>| matches!(&result, Err(Error::InvalidArgument(reason)) if reason == "hash mode 3, at most 2");
     for path in [&[1, 2, 3, 4][..], &[1, 2]] {
         assert!(reserved(
@@ -2584,6 +2647,24 @@ async fn automatic_contact_updates_catch_up_after_a_reconnect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn automatic_contact_updates_can_be_turned_off() {
+    let advert = [&[0x80][..], &KEY].concat();
+    let (mc, device) = client(Options::default(), one_contact);
+    mc.connect().await.unwrap();
+    assert!(!mc.auto_update_contacts());
+    // reads after an advert, with the updates on or off
+    let mut reads = 0;
+    for (on, expected) in [(false, 0), (true, 1), (true, 1), (false, 0), (true, 1)] {
+        mc.set_auto_update_contacts(on);
+        assert_eq!(mc.auto_update_contacts(), on);
+        device.push(advert.clone()).await;
+        device.settle().await;
+        reads += expected;
+        assert_eq!(device.commands_with(4).len(), reads);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_advert_during_a_contact_list_has_the_contacts_read_again() {
     // the advert comes after the list brought its contact, so the list may
     // hold the contact from before the change
@@ -2683,6 +2764,30 @@ async fn a_busy_device_refuses_a_second_contact_list() {
         mc.get_contacts(0).await,
         Err(Error::Device(ErrorCode::BadState))
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_reply_within_a_contact_list_ends_its_request() {
+    // the reply to another app's command on another link (firmware 1.17 on):
+    // the request fails as in meshcore_py, the list goes on into the cache
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        4 => vec![
+            vec![2, 2, 0, 0, 0],
+            contact_frame(3, KEY, "Alice", 0xff, &[]),
+            err(2),
+            contact_frame(3, [0x22; 32], "Rep", 0xff, &[]),
+            [&[4u8][..], &1000u32.to_le_bytes()].concat(),
+        ],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    assert!(matches!(
+        mc.get_contacts(0).await,
+        Err(Error::Device(ErrorCode::NotFound))
+    ));
+    device.settle().await;
+    assert_eq!(mc.contacts().len(), 2);
+    assert!(!mc.contacts_dirty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -4181,8 +4286,8 @@ async fn a_key_of_zero_bytes_is_refused_before_sending() {
 #[tokio::test(start_paused = true)]
 async fn inputs_right_at_the_limits_go_out() {
     // inputs right at the limits beyond which the client refuses them (most
-    // in the test above, paths and signing in tests of their own): each goes
-    // out and is answered
+    // in texts_longer_than_the_firmware_takes_are_refused, paths and signing
+    // in tests of their own): each goes out and is answered
     let (mc, _device) = client(Options::default(), |cmd| match cmd[0] {
         2 | 26 => vec![sent_frame(false, 1, 1000)],
         33 => vec![[&[19u8, 0][..], &8192u32.to_le_bytes()].concat()],
@@ -4492,6 +4597,40 @@ async fn remote_answers_still_arrive_after_a_reconnect() {
         .push(binary_response(0xbeef, &status_fields(4100)))
         .await;
     assert_eq!(pending.await.unwrap().unwrap().bat, 4100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remote_request_ends_when_the_connection_is_reported_gone() {
+    // not only after the 60 s it would wait for the node: with the link when
+    // nothing brings it back, once the three attempts a second apart have
+    // failed, and with a disconnect
+    for (auto_reconnect, drops, ends_after) in [(false, true, 0), (true, true, 3), (true, false, 0)]
+    {
+        let options = Options {
+            auto_reconnect,
+            ..Options::default()
+        };
+        let (mc, device) = client(options, |cmd| match cmd[0] {
+            50 => vec![sent_frame(false, 0xbeef, 48_000)],
+            _ => vec![],
+        });
+        mc.connect().await.unwrap();
+        let pending = tokio::spawn({
+            let mc = mc.clone();
+            async move { mc.req_status_sync(&key(), RequestOptions::default()).await }
+        });
+        device.settle().await;
+        let started = tokio::time::Instant::now();
+        if drops {
+            device.refuse_opens();
+            device.drop_link().await;
+        } else {
+            mc.disconnect().await.unwrap();
+        }
+        let ended = pending.await.unwrap();
+        assert!(matches!(ended, Err(Error::ConnectionLost)), "{ended:?}");
+        assert_eq!(started.elapsed().as_secs(), ends_after);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -4954,6 +5093,35 @@ async fn a_disconnect_while_a_connect_waits_for_its_turn_stops_the_fetching() {
         fetched,
         "the fetching went on"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_stops_the_fetching_right_away() {
+    // as meshcore_py's does, not only once it takes the link down: a connect
+    // that comes in while it waits for the command in flight does so before
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        10 => vec![vec![10]],
+        _ => vec![],
+    });
+    let fetches = || device.commands_with(10).len();
+    mc.connect().await.unwrap();
+    mc.start_auto_message_fetching();
+    device.settle().await;
+    assert_eq!(fetches(), 1);
+    let (command, disconnect) = disconnect_behind_a_command(&mc, &device).await;
+    mc.connect().await.unwrap();
+    device.settle().await;
+    disconnect.await.unwrap().unwrap();
+    assert!(matches!(command.await.unwrap(), Err(Error::ConnectionLost)));
+    assert!(mc.is_connected());
+    assert_eq!(fetches(), 1, "the fetching went on");
+    // one started while a disconnect waits is not stopped by it
+    let (_, disconnect) = disconnect_behind_a_command(&mc, &device).await;
+    mc.start_auto_message_fetching();
+    disconnect.await.unwrap().unwrap();
+    mc.connect().await.unwrap();
+    device.settle().await;
+    assert_eq!(fetches(), 2, "the fetching was stopped");
 }
 
 /// A device that answers `APP_START` and drops the link right after.

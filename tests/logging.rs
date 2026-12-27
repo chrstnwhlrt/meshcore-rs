@@ -523,17 +523,20 @@ async fn unreadable_neighbours() {
     );
 }
 
-/// A status answer cut short, which meshcore_py drops without a line, and a
-/// subscription answer without its expiry, in which it reads zeros: lines of
-/// the form meshcore_py logs for the other answers.
-async fn unreadable_status_and_subscription() {
+/// Answers meshcore_py logs no line for: a status answer cut short, which it
+/// drops, a subscription answer without its expiry and an MMA or regions
+/// answer that ends within the node's clock, which it reads as zeros or empty,
+/// and such an owner answer, for which it raises an error. They get lines of
+/// the form it logs for others.
+async fn unreadable_answers() {
     let (mc, _device) = client(Options::default(), |cmd| match cmd[0] {
-        50 => {
+        30 => vec![vec![1, 2]],
+        50 | 57 => {
             let tag = 0x600 + u32::from(cmd[33]);
-            let answer = if cmd[33] == 0x01 {
-                vec![1; 40]
-            } else {
-                vec![1]
+            let answer = match (cmd[0], cmd[33]) {
+                (50, 1) => vec![1; 40],
+                (50, 8) => vec![1],
+                _ => vec![1; 3],
             };
             vec![sent_frame(false, tag, 1000), binary_response(tag, &answer)]
         }
@@ -545,17 +548,21 @@ async fn unreadable_status_and_subscription() {
         let options = RequestOptions::default();
         let status = mc.req_status_sync(&key, options).await;
         assert!(matches!(status, Err(Error::Timeout)));
+        let series = mc.req_mma_sync(&key, 3600, 0, options).await;
+        assert!(matches!(series, Err(Error::Timeout)));
         let subscription = mc.req_subscribe_sync(&key, [1, 2, 3, 4], 60, &[1, 103, 10], options);
         assert!(matches!(subscription.await, Err(Error::Protocol(_))));
+        let regions = mc.req_regions_sync(&key, options).await;
+        assert!(matches!(regions, Err(Error::Protocol(_))));
+        let owner = mc.req_owner_sync(&key, options).await;
+        assert!(matches!(owner, Err(Error::Protocol(_))));
     })
     .await;
-    assert_eq!(
-        lines,
-        [
-            "ERROR:Error parsing binary STATUS response: protocol error: invalid_frame_length",
-            "ERROR:Error parsing binary TELEM_SUBSCRIBE response: protocol error: invalid_frame_length"
-        ]
-    );
+    let unreadable = ["STATUS", "MMA", "TELEM_SUBSCRIBE", "REGIONS", "OWNER"];
+    let line = |name| {
+        format!("ERROR:Error parsing binary {name} response: protocol error: invalid_frame_length")
+    };
+    assert_eq!(lines, unreadable.map(line));
 }
 
 /// A sensor's push cut short, which meshcore_py reads with what bytes there
@@ -796,7 +803,7 @@ async fn lines_read_as_meshcore_py() {
     refused_sign_chunk().await;
     retries_without_the_reset().await;
     unreadable_neighbours().await;
-    unreadable_status_and_subscription().await;
+    unreadable_answers().await;
     unreadable_push().await;
     unusable_reply_paths().await;
     let (mc, device) = client(Options::default(), |cmd| match cmd[0] {

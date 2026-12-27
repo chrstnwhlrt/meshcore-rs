@@ -68,6 +68,9 @@ add(bytes([0x86, 0]) + KEY[:6])
 add(bytes([0x87, 0]) + KEY[:6] + u16(4100) + bytes(50) + u32(7))
 adv = KEY2 + u32(1000) + bytes(64) + bytes([0x92]) + i32(53551100) + i32(9993700) + b'Rep1'
 add(bytes([0x88, 0x18, 0xa6]) + bytes([0x11, 0x01, 0x5f]) + adv)
+# one with both feature fields
+adv = KEY2 + u32(1001) + bytes(64) + bytes([0xf2]) + i32(53551100) + i32(9993700) + bytes([1, 2, 3, 4]) + b'Rep2'
+add(bytes([0x88, 0x18, 0xa6]) + bytes([0x11, 0x00]) + adv)
 add(bytes([0x88, 0x18, 0xa6]) + bytes([0x15, 0x00, 0x99, 0x01, 0x02]) + bytes(16))
 add(bytes([0x88, 0x18, 0xa6, 0x15]))
 # A group text of #public (the channel info above: index 2, secret 00..0f)

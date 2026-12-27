@@ -795,6 +795,14 @@ mod tests {
             MinDeltas::from(&[1u8, 103, 10]).encode().unwrap(),
             [1, 103, 10]
         );
+        assert_eq!(
+            MinDeltas::from(&vec![1u8, 103, 10]).encode().unwrap(),
+            [1, 103, 10]
+        );
+        assert_eq!(
+            MinDeltas::from(&temperature.to_vec()).encode().unwrap(),
+            encode(&temperature)
+        );
         // GPS: the least distance moved, in mm in the first 4 of its 9 bytes
         let moved = [MinDelta::new(2, LppType::Gps, 25.0)];
         assert_eq!(encode(&moved), [2, 136, 0, 0, 0x61, 0xa8, 0, 0, 0, 0, 0]);
@@ -876,6 +884,20 @@ mod tests {
         }
         let (entries, _) = parse_mma(&buf);
         assert_eq!(entries[0].avg, LppValue::Scalar(66_051.0));
+
+        // the other types of three values: 6 and 3 bytes read as one number
+        let series = [
+            &[1, 113][..],
+            &[0, 0, 0, 0, 0, 5].repeat(3),
+            &[2, 134],
+            &[0xff; 18],
+            &[3, 135],
+            &[0, 1, 0].repeat(3),
+        ];
+        let (entries, undecoded) = parse_mma(&series.concat());
+        assert_eq!(undecoded, Vec::<u8>::new());
+        let averages: Vec<_> = entries.iter().map(|entry| entry.avg.as_f64()).collect();
+        assert_eq!(averages, [Some(5.0), Some(-1.0), Some(256.0)]);
 
         // an unknown type, a series cut short and a missing type byte end the
         // reading; the series before stay

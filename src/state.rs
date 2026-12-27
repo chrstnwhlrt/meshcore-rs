@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::error::{ErrorCode, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::event::{ErrorInfo, Event};
 use crate::lpp::Telemetry;
 use crate::packet::{PacketParser, message_hash};
@@ -183,7 +183,7 @@ impl State {
                     Vec::new()
                 } else {
                     let reason = match err {
-                        crate::Error::Protocol(reason) => reason,
+                        Error::Protocol(reason) => reason,
                         other => other.to_string(),
                     };
                     vec![Event::Error(ErrorInfo::unreadable(code, reason))]
@@ -388,7 +388,11 @@ impl State {
                     max_length: r.u32()?,
                 }
             }
-            PacketType::Signature => Event::Signature(data.to_vec()),
+            PacketType::Signature => {
+                // An Ed25519 signature has 64 bytes.
+                ByteReader::new(data).skip(64)?;
+                Event::Signature(data.to_vec())
+            }
             PacketType::Disabled => {
                 self.note_change(Answer::Refused);
                 Event::Disabled
@@ -533,19 +537,10 @@ impl State {
         }
         let prefix = request.pubkey_prefix;
         let typed = match request.kind {
-            // A line in the form of meshcore_py's for the other answers;
-            // meshcore_py drops a status answer cut short without one.
+            // meshcore_py drops a status answer cut short without a line
             RequestKind::Binary(BinaryReqType::Status) => {
-                match parse::status(body, prefix, Some(tag)) {
-                    Ok(status) => Some(Event::StatusResponse(Box::new(status))),
-                    Err(err) => {
-                        log::error!(
-                            target: "meshcore",
-                            "Error parsing binary STATUS response: {err}"
-                        );
-                        None
-                    }
-                }
+                let status = parse::status(body, prefix, Some(tag));
+                typed_answer("STATUS", status, Event::StatusResponse)
             }
             RequestKind::Binary(BinaryReqType::Telemetry) => {
                 Some(Event::TelemetryResponse(Box::new(TelemetryResponse {
@@ -555,7 +550,7 @@ impl State {
                 })))
             }
             RequestKind::Binary(BinaryReqType::Mma) => {
-                Some(Event::MmaResponse(Box::new(parse::mma(body, prefix, tag))))
+                typed_answer("MMA", parse::mma(body, prefix, tag), Event::MmaResponse)
             }
             RequestKind::Binary(BinaryReqType::Acl) => {
                 Some(Event::AclResponse(Box::new(AclResponse {
@@ -565,16 +560,9 @@ impl State {
                 })))
             }
             RequestKind::Binary(BinaryReqType::Neighbours) => {
-                match parse::neighbours(body, prefix, tag, request.neighbours_prefix_len) {
-                    Ok(neighbours) => Some(Event::NeighboursResponse(Box::new(neighbours))),
-                    Err(err) => {
-                        log::error!(
-                            target: "meshcore",
-                            "Error parsing binary NEIGHBOURS response: {err}"
-                        );
-                        None
-                    }
-                }
+                let prefix_len = request.neighbours_prefix_len;
+                let neighbours = parse::neighbours(body, prefix, tag, prefix_len);
+                typed_answer("NEIGHBOURS", neighbours, Event::NeighboursResponse)
             }
             RequestKind::Binary(BinaryReqType::TelemSubscribe) => {
                 if let Some(push_tag) = request.push_tag {
@@ -590,16 +578,10 @@ impl State {
                 None
             }
             // meshcore_py reads a push cut short with what bytes there are
-            RequestKind::PushedTelemetry => match parse::pushed_telemetry(body, prefix, tag) {
-                Ok(push) => Some(Event::PushedTelemetry(Box::new(push))),
-                Err(err) => {
-                    log::error!(
-                        target: "meshcore",
-                        "Error parsing binary PUSHED_TELEMETRY response: {err}"
-                    );
-                    None
-                }
-            },
+            RequestKind::PushedTelemetry => {
+                let push = parse::pushed_telemetry(body, prefix, tag);
+                typed_answer("PUSHED_TELEMETRY", push, Event::PushedTelemetry)
+            }
             _ => None,
         };
         events.extend(typed);
@@ -672,11 +654,9 @@ impl State {
         {
             self.pending.remove(&tag);
         }
-        let prepared = self.prepared.iter_mut().map(|p| &mut p.push_tag);
-        let pending = self.pending.values_mut().map(|r| &mut r.push_tag);
-        for bound in prepared.chain(pending) {
-            if *bound == Some(push_tag) {
-                *bound = None;
+        for request in self.pending.values_mut() {
+            if request.push_tag == Some(push_tag) {
+                request.push_tag = None;
             }
         }
     }
@@ -875,6 +855,25 @@ impl State {
             .iter()
             .find(|c| c.public_key.starts_with(prefix))
     }
+}
+
+/// The typed event of a node's answer. One that cannot be read comes only as
+/// the raw event, with a line logged.
+fn typed_answer<T>(
+    name: &str,
+    answer: Result<T>,
+    event: impl FnOnce(Box<T>) -> Event,
+) -> Option<Event> {
+    answer
+        .inspect_err(|err| log_unreadable_answer(name, err))
+        .ok()
+        .map(|answer| event(Box::new(answer)))
+}
+
+/// Logs that a node's answer could not be read, in the form of meshcore_py's
+/// lines for that.
+pub(crate) fn log_unreadable_answer(name: &str, err: &Error) {
+    log::error!(target: "meshcore", "Error parsing binary {name} response: {err}");
 }
 
 fn upsert(list: &mut Vec<Contact>, contact: Contact) {

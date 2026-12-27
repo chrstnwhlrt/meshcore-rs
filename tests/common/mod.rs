@@ -30,6 +30,7 @@ pub struct Device {
     during_open: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
     exclusive: Arc<AtomicBool>,
     in_use: Arc<AtomicBool>,
+    unreachable: Arc<AtomicBool>,
 }
 
 /// The device's port from the start of an open to the end of closing.
@@ -47,6 +48,11 @@ impl Device {
         self.exclusive.store(true, Ordering::SeqCst);
     }
 
+    /// Makes opening fail from now on, as when the device is gone.
+    pub fn refuse_opens(&self) {
+        self.unreachable.store(true, Ordering::SeqCst);
+    }
+
     /// Whether a link is open, being opened or not closed yet.
     pub fn in_use(&self) -> bool {
         self.in_use.load(Ordering::SeqCst)
@@ -54,6 +60,9 @@ impl Device {
 
     /// Takes the port for an open.
     fn port(&self) -> meshcore::Result<Port> {
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        }
         let in_use = self.in_use.swap(true, Ordering::SeqCst);
         if in_use && self.exclusive.load(Ordering::SeqCst) {
             return Err(std::io::Error::from(std::io::ErrorKind::ResourceBusy).into());
@@ -289,6 +298,7 @@ pub fn client_on_device(
         during_open: Arc::default(),
         exclusive: Arc::default(),
         in_use: Arc::default(),
+        unreachable: Arc::default(),
     };
     let transport = MockTransport {
         responder: Arc::new(responder),

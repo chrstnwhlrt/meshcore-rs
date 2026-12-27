@@ -16,7 +16,7 @@ use crate::lpp::{MinDeltas, Telemetry};
 use crate::protocol::bytes::lossy_ignore;
 use crate::protocol::codes::{AnonReqType, BinaryReqType, CommandType};
 use crate::protocol::path::{PathLen, encode_reply_path};
-use crate::state::{PreparedRequest, RequestKind, State};
+use crate::state::{PreparedRequest, RequestKind, State, log_unreadable_answer};
 use crate::types::{
     AclEntry, AnonOwner, BinaryResponse, MmaEntry, NeighboursQuery, NeighboursResponse, OwnerInfo,
     PublicKey, SensorSubscription, SentInfo, StatusResponse,
@@ -101,6 +101,17 @@ fn encoded_min_deltas(min_deltas: MinDeltas<'_>) -> Result<Vec<u8>> {
         return Err(Error::invalid("min_deltas must be 3 to 14 bytes"));
     }
     Ok(encoded)
+}
+
+/// What a node's answer to the request `name` holds from byte `start` on. One
+/// that ends before cannot be read; meshcore_py takes the missing bytes for
+/// zeros or reads it as empty.
+fn answer_from<'a>(name: &str, answer: &'a [u8], start: usize) -> Result<&'a [u8]> {
+    answer.get(start..).ok_or_else(|| {
+        let err = Error::protocol("invalid_frame_length");
+        log_unreadable_answer(name, &err);
+        err
+    })
 }
 
 /// Unbinds the push tag of a subscription that ends without the node's
@@ -560,15 +571,8 @@ impl MeshCore {
                 },
             )
             .await?;
-        if answer.len() < 2 {
-            // meshcore_py reads zeros for the missing bytes, without a line
-            let err = Error::protocol("invalid_frame_length");
-            log::error!(
-                target: "meshcore",
-                "Error parsing binary TELEM_SUBSCRIBE response: {err}"
-            );
-            return Err(err);
-        }
+        // its first 2 bytes are the expiry
+        answer_from("TELEM_SUBSCRIBE", &answer, 2)?;
         Ok(SensorSubscription {
             expiry_secs: u16::from_le_bytes([answer[0], answer[1]]),
             scope: lossy_ignore(answer.get(4..).unwrap_or_default())
@@ -755,9 +759,8 @@ impl MeshCore {
     ) -> Result<String> {
         let answer = self.anon_answer(dst, AnonReqType::Regions, options).await?;
         // the answer starts with the repeater's clock
-        Ok(lossy_ignore(answer.data.get(4..).unwrap_or_default())
-            .trim_matches('\0')
-            .to_string())
+        let regions = answer_from("REGIONS", &answer.data, 4)?;
+        Ok(lossy_ignore(regions).trim_matches('\0').to_string())
     }
 
     /// Sends an anonymous owner request without waiting.
@@ -776,8 +779,8 @@ impl MeshCore {
         options: RequestOptions,
     ) -> Result<AnonOwner> {
         let answer = self.anon_answer(dst, AnonReqType::Owner, options).await?;
-        let text = lossy_ignore(answer.data.get(4..).unwrap_or_default());
         // After its clock the repeater sends "name\nowner", NUL padded.
+        let text = lossy_ignore(answer_from("OWNER", &answer.data, 4)?);
         let (name, owner) = text
             .split_once('\n')
             .unwrap_or((text.trim_end_matches('\0'), ""));
