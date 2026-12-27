@@ -499,7 +499,10 @@ impl Outcome {
                 Event::Disconnected { .. } => {
                     self.rule(std::mem::take(&mut up), "a link is reported gone once");
                 }
-                Event::ContactMessage(message) => messages.push(message.sender_timestamp as usize),
+                Event::ContactMessage(message) => {
+                    self.rule(up, "a message comes while its link is reported up");
+                    messages.push(message.sender_timestamp as usize);
+                }
                 _ => {}
             }
         }

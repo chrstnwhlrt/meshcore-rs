@@ -56,8 +56,10 @@ going to the device found first, a clone finding its device anew, the notify
 sessions of v0.10.24 (refusing a device whose notifications another program
 kept, ending the session of a connect given up halfway), and from v0.12.3 the
 next connect waiting until BlueZ took down the link of one given up. Firmware
-1.19.0 has not run on hardware with the library; what it changes was checked
-against its source.
+1.19.0 ran with the library on the T-LoRa only, over USB and through
+meshcore-cli-rs: the read commands (last with the code of v0.12.4) and, with
+that of v0.12.2, the radio settings, a contact's path and direct messages over a
+repeater with their ACKs. What else it changes was checked against its source.
 `examples/check.rs` runs such checks against any device (see Development).
 
 ## Installation

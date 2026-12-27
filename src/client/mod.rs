@@ -636,11 +636,14 @@ impl MeshCore {
     /// Closes the link, stops automatic message fetching and reconnecting, and
     /// reports the connection gone ([`Event::Disconnected`] with
     /// `manual_disconnect`, when it was up). Automatic contact updates stay on
-    /// and work again after the next [`connect`](Self::connect). A command in
-    /// flight has half a second to finish before: a message the device is
-    /// handing out would be lost. Meanwhile the client is not
-    /// [connected](Self::is_connected), those that wait for their turn are not
-    /// sent any more, and a link that drops is reported gone with
+    /// and work again after the next [`connect`](Self::connect).
+    ///
+    /// A command in flight has half a second to finish before, as a message the
+    /// device is handing out would be lost otherwise. That message comes as an
+    /// event before the `Disconnected`, so read a
+    /// [subscription](Self::subscribe) up to there. Meanwhile the client is not
+    /// [connected](Self::is_connected), commands that wait for their turn are
+    /// not sent any more, and a link that drops is reported gone with
     /// `manual_disconnect` too, without reconnecting. A `connect` that comes in
     /// meanwhile takes over at once; the fetching stays stopped.
     ///
