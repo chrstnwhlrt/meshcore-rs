@@ -113,8 +113,9 @@ fn a_session_end_to_end() {
         assert!(matches!(next(&mut events).await, Event::MessagesWaiting));
         mc.disconnect().await.unwrap();
         assert!(!mc.is_connected() && !bluez.connected());
-        let app_start = b"\x01\x03      mccli".to_vec();
-        assert_eq!(bluez.written(), [app_start, vec![20]]);
+        let session_start = [b"\x01\x03      mccli".to_vec(), vec![22, 3]];
+        assert_eq!(bluez.written()[..2], session_start);
+        assert_eq!(bluez.written()[2..], [[20]]);
     });
 }
 

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use common::{
     Device, KEY, Random, ack_frame, binary_response, client, client_answering_app_start,
-    client_on_device, contact_frame, err, ok, poll_once, self_info_frame, sent_frame,
-    status_fields,
+    client_on_device, contact_frame, device_info_frame, err, ok, poll_once, self_info_frame,
+    sent_frame, status_fields,
 };
 use meshcore::{
     BinaryReqType, Contact, ContactType, Error, ErrorCode, Event, EventKind, FloodScope, LppType,
@@ -48,6 +48,125 @@ async fn connect_sends_app_start_and_tracks_self_info() {
         kinds.push(event.kind());
     }
     assert!(kinds.contains(&EventKind::Disconnected));
+}
+
+/// The frames every new link starts with.
+fn session_start() -> [Vec<u8>; 2] {
+    [b"\x01\x03      mccli".to_vec(), vec![22, 3]]
+}
+
+/// The kinds of the events received so far.
+fn kinds(events: &mut Subscription) -> Vec<EventKind> {
+    std::iter::from_fn(|| events.try_recv())
+        .map(|event| event.kind())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_link_starts_with_app_start_and_a_device_query() {
+    // as in meshcore_py: until the query, the device passes on messages in the
+    // old frames, without their SNR
+    use EventKind::{Connected, DeviceInfo, SelfInfo};
+    let options = Options {
+        auto_reconnect: true,
+        ..Options::default()
+    };
+    let (mc, device) = client(options, |_| vec![]);
+    let mut events = mc.subscribe();
+    mc.connect().await.unwrap();
+    assert_eq!(device.commands(), session_start());
+    assert_eq!(kinds(&mut events), [Connected, SelfInfo, DeviceInfo]);
+    // a reconnect is reported once the session started
+    device.drop_link().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(device.commands()[2..], session_start());
+    assert_eq!(kinds(&mut events), [SelfInfo, DeviceInfo, Connected]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connect_does_without_an_answer_to_its_device_query() {
+    // none, an error and one cut short
+    for (answer, seconds) in [(vec![], 2), (vec![err(1)], 0), (vec![vec![13, 14, 175]], 0)] {
+        let (mc, device) = client_on_device(Options::default(), move |cmd| match cmd[0] {
+            1 => vec![self_info_frame("Node")],
+            22 => answer.clone(),
+            _ => vec![ok()],
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(mc.connect().await.unwrap().name, "Node");
+        assert_eq!(started.elapsed().as_secs(), seconds);
+        assert_eq!(device.commands(), session_start());
+        assert!(mc.is_connected());
+        mc.set_time(1).await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_sends_the_device_query_also_after_an_unanswered_app_start() {
+    // as in meshcore_py: the device may just have needed longer to boot
+    let options = Options {
+        auto_reconnect: true,
+        ..Options::default()
+    };
+    let starts = AtomicU32::new(0);
+    let (mc, device) = client_on_device(options, move |cmd| match cmd[0] {
+        1 if starts.fetch_add(1, Ordering::SeqCst) == 0 => vec![self_info_frame("Node")],
+        22 => vec![device_info_frame(1)],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    device.drop_link().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(device.commands()[2..], session_start());
+    let reported = kinds(&mut events);
+    assert_eq!(reported, [EventKind::DeviceInfo, EventKind::Connected]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_command_goes_out_after_the_session_start() {
+    // not between APP_START and the device query: the connect would wait for
+    // it, without end when it is not polled
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        20 => vec![vec![12, 0xd4, 0x0d]],
+        _ => vec![],
+    });
+    device.slow_write(Duration::from_millis(100));
+    let connect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.connect().await }
+    });
+    device.settle().await;
+    let mut battery = Box::pin(mc.get_bat());
+    assert!(!poll_once(&mut battery).await);
+    let connected = tokio::time::timeout(Duration::from_secs(5), connect).await;
+    let connected = connected.expect("the connect waits for the command");
+    connected.unwrap().unwrap();
+    assert_eq!(battery.await.unwrap().level, 3540);
+    assert_eq!(device.commands()[..2], session_start());
+    assert_eq!(device.commands()[2..], [[20]]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_comes_in_during_the_device_query_replaces_the_connect() {
+    // APP_START was answered, the query is not
+    for connects in [false, true] {
+        let (mc, device) = client_answering_app_start(|| true);
+        let first = tokio::spawn({
+            let mc = mc.clone();
+            async move { mc.connect().await }
+        });
+        device.settle().await;
+        assert_eq!(device.commands(), session_start());
+        if connects {
+            mc.connect().await.unwrap();
+        } else {
+            mc.disconnect().await.unwrap();
+        }
+        let first = first.await.unwrap();
+        assert!(matches!(first, Err(Error::NotConnected)), "{first:?}");
+        assert_eq!(mc.is_connected(), connects);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -380,7 +499,7 @@ async fn a_frame_is_written_to_its_end_when_its_command_is_given_up() {
     assert!(given_up.is_err());
     assert_eq!(mc.get_bat().await.unwrap().level, 3540);
     let sent: Vec<u8> = device.commands().iter().map(|c| c[0]).collect();
-    assert_eq!(sent, [1, 5, 20]);
+    assert_eq!(sent, [1, 22, 5, 20]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -814,7 +933,7 @@ async fn a_single_setter_reads_the_settings_first_when_none_are_held() {
     assert_eq!(mc.self_info(), None);
     mc.set_multi_acks(2).await.unwrap();
     let codes: Vec<u8> = device.commands().iter().map(|cmd| cmd[0]).collect();
-    assert_eq!(codes, [1, 51, 1, 38]);
+    assert_eq!(codes, [1, 22, 51, 1, 38]);
     // the others go back as the device reports them
     let manual = u8::from(held.manual_add_contacts);
     let modes = held.telemetry_mode_byte();
@@ -1072,7 +1191,8 @@ async fn contact_changes_are_written_and_cached() {
         .await
         .unwrap();
     assert_eq!(changed.out_path_len, PathLen::new(3, 1).unwrap());
-    assert_eq!(device.commands_with(22).len(), 1);
+    // the connect's and this one
+    assert_eq!(device.commands_with(22).len(), 2);
     let frame = device.commands_with(9).last().unwrap().clone();
     assert_eq!(frame[35], 0x43);
     assert_eq!(frame[36..42], [1, 2, 3, 4, 5, 6]);
@@ -1083,7 +1203,7 @@ async fn contact_changes_are_written_and_cached() {
         .await
         .unwrap();
     assert_eq!(explicit.out_path_len, PathLen::new(2, 2).unwrap());
-    assert_eq!(device.commands_with(22).len(), 1);
+    assert_eq!(device.commands_with(22).len(), 2);
 
     let flagged = mc.change_contact_flags(&changed, 1).await.unwrap();
     assert_eq!(flagged.flags, 1);
@@ -1451,11 +1571,12 @@ async fn a_path_without_hash_mode_fails_when_the_device_query_fails() {
         Err(Error::Device(ErrorCode::UnsupportedCmd))
     ));
     assert_eq!(device.commands_with(9).len(), 0);
+    let queries = device.commands_with(22).len();
     // with the mode given, no query is needed
     mc.change_contact_path(&contact, &[1, 2], Some(1))
         .await
         .unwrap();
-    assert_eq!(device.commands_with(22).len(), 2);
+    assert_eq!(device.commands_with(22).len(), queries);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1779,12 +1900,7 @@ async fn anonymous_request_to_a_flood_contact_goes_zero_hop_and_back() {
         .await
         .unwrap();
     assert_eq!(sent.suggested_timeout, 1000);
-    let codes: Vec<u8> = device
-        .commands()
-        .iter()
-        .map(|c| c[0])
-        .filter(|&c| c != 1)
-        .collect();
+    let codes: Vec<u8> = device.commands()[2..].iter().map(|c| c[0]).collect();
     // read the device's record, set zero-hop (mode from DEVICE_QUERY), send, reset
     assert_eq!(codes, vec![30, 22, 9, 57, 13]);
     assert!(mc.contact(&key()).unwrap().is_flood());
@@ -1813,12 +1929,7 @@ async fn an_anonymous_request_given_up_halfway_still_resets_the_path() {
             .is_err()
     );
     device.settle().await;
-    let codes: Vec<u8> = device
-        .commands()
-        .iter()
-        .map(|c| c[0])
-        .filter(|&c| c != 1)
-        .collect();
+    let codes: Vec<u8> = device.commands()[2..].iter().map(|c| c[0]).collect();
     assert_eq!(codes, vec![30, 22, 9, 57, 13]);
     assert!(mc.contact(&key).unwrap().is_flood());
 }
@@ -1852,12 +1963,7 @@ async fn a_zero_hop_change_without_an_answer_is_set_back_to_flood() {
         } else {
             assert!(matches!(result, Err(Error::Timeout)));
         }
-        let codes: Vec<u8> = device
-            .commands()
-            .iter()
-            .map(|c| c[0])
-            .filter(|&c| c != 1)
-            .collect();
+        let codes: Vec<u8> = device.commands()[2..].iter().map(|c| c[0]).collect();
         // read the device's record, query the hash mode, set zero-hop, reset
         assert_eq!(codes, vec![30, 22, 9, 13]);
         assert!(mc.contact(&key()).unwrap().is_flood());
@@ -1890,12 +1996,7 @@ async fn a_zero_hop_path_takes_mode_0_when_the_device_does_not_tell_its_own() {
         )
         .await
         .unwrap();
-        let codes: Vec<u8> = device
-            .commands()
-            .iter()
-            .map(|c| c[0])
-            .filter(|&c| c != 1)
-            .collect();
+        let codes: Vec<u8> = device.commands()[2..].iter().map(|c| c[0]).collect();
         assert_eq!(codes, vec![30, 22, 9, 57, 13]);
         // zero hops of 1-byte hashes
         assert_eq!(device.commands_with(9)[0][35], 0);
@@ -2634,11 +2735,10 @@ async fn automatic_contact_updates_catch_up_after_a_reconnect() {
     mc.get_contacts(0).await.unwrap();
     device.drop_link().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let app_start = b"\x01\x03      mccli".to_vec();
-    assert_eq!(
-        device.commands(),
-        [app_start.clone(), vec![4], app_start, contacts_since()]
-    );
+    let [app_start, query] = session_start();
+    let connect = [app_start.clone(), query.clone(), vec![4]];
+    let reconnect = [app_start, query, contacts_since()];
+    assert_eq!(device.commands(), [connect, reconnect].concat());
     assert!(!mc.contacts_dirty());
     // a session started anew on the same link has missed nothing
     mc.send_appstart().await.unwrap();
@@ -3246,6 +3346,24 @@ async fn signing_sends_the_data_in_chunks() {
     assert!(matches!(too_long, Err(Error::InvalidArgument(_))));
     assert_eq!(device.commands_with(33).len(), 2);
     assert_eq!(device.commands_with(34).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chunk_to_sign_without_an_answer_ends_the_signing() {
+    // after 5 s, as in meshcore_py: the device may lack it, and would sign the
+    // rest
+    let (mc, device) = client(Options::default(), |cmd| match cmd[0] {
+        33 => vec![[&[19u8, 0][..], &8192u32.to_le_bytes()].concat()],
+        35 => vec![[&[20u8][..], &[0x5a; 64]].concat()],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let started = tokio::time::Instant::now();
+    let signed = mc.sign(&[1; 200], 120, None).await;
+    assert!(matches!(signed, Err(Error::Timeout)), "{signed:?}");
+    assert_eq!(started.elapsed().as_secs(), 5);
+    assert_eq!(device.commands_with(34).len(), 1);
+    assert_eq!(device.commands_with(35).len(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4272,9 +4390,8 @@ async fn a_key_of_zero_bytes_is_refused_before_sending() {
     let changed = mc.change_contact_path(&zero, &[0xaa], None).await;
     assert!(refused(changed.map(drop)));
     device.settle().await;
-    // neither the contact nor the query for the hash mode went out
-    assert_eq!(device.commands_with(9).len(), 0);
-    assert_eq!(device.commands_with(22).len(), 0);
+    // neither the contact nor a query for the hash mode went out
+    assert_eq!(device.commands(), session_start());
     // a key with one byte that is not zero goes out
     let mut key = [0; 32];
     key[31] = 1;
@@ -4800,6 +4917,127 @@ async fn auto_fetch_picks_up_waiting_messages() {
     mc.stop_auto_message_fetching();
 }
 
+/// A device that answers the requests for a message with these frames, one
+/// entry for each, and has no more messages then.
+fn device_answering(answers: Vec<Vec<Vec<u8>>>) -> (meshcore::MeshCore, Device) {
+    let answers = std::sync::Mutex::new(answers.into_iter());
+    client(Options::default(), move |cmd| match cmd[0] {
+        10 => {
+            let next = answers.lock().unwrap().next();
+            next.unwrap_or_else(|| vec![vec![10]])
+        }
+        _ => vec![],
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_fetch_asks_again_after_a_failure() {
+    // half a second later, as meshcore_py: an error may be the late reply to
+    // another command, and what waits would come only with the next report
+    let unreadable = vec![7, 1];
+    let (mc, device) = device_answering(vec![
+        vec![err(2)],
+        vec![private_message(b"a")],
+        vec![unreadable],
+        vec![private_message(b"b")],
+    ]);
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let started = tokio::time::Instant::now();
+    mc.start_auto_message_fetching();
+    assert_eq!(next_message(&mut events).await, "a");
+    assert_eq!(started.elapsed(), Duration::from_millis(500));
+    assert_eq!(next_message(&mut events).await, "b");
+    // a tenth of a second after "a", then the failure
+    assert_eq!(started.elapsed(), Duration::from_millis(1100));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(device.commands_with(10).len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_fetch_asks_again_when_there_is_no_answer() {
+    let (mc, device) = device_answering(vec![vec![], vec![private_message(b"late")]]);
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let started = tokio::time::Instant::now();
+    mc.start_auto_message_fetching();
+    assert_eq!(next_message(&mut events).await, "late");
+    // the 15 s a command waits, then the pause
+    assert_eq!(started.elapsed(), Duration::from_millis(15_500));
+    assert_eq!(device.commands_with(10).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_fetch_gives_up_after_five_failures_in_a_row() {
+    // a message in between starts the count again
+    let failures = |count| vec![vec![err(2)]; count];
+    let message = vec![vec![private_message(b"hi")]];
+    let (mc, device) = device_answering([failures(4), message, failures(5)].concat());
+    let requests = || device.commands_with(10).len();
+    mc.connect().await.unwrap();
+    mc.start_auto_message_fetching();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(requests(), 10);
+    // until the device reports messages again
+    device.push(vec![0x83]).await;
+    device.settle().await;
+    assert_eq!(requests(), 11);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_fetch_does_not_give_up_on_what_is_reported_meanwhile() {
+    // the report comes after the fifth request, before its failure
+    let mut answers = vec![vec![err(2)]; 5];
+    answers[4].insert(0, vec![0x83]);
+    answers.push(vec![private_message(b"new")]);
+    let (mc, device) = device_answering(answers);
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    let started = tokio::time::Instant::now();
+    mc.start_auto_message_fetching();
+    assert_eq!(next_message(&mut events).await, "new");
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(device.commands_with(10).len(), 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_fetch_asks_no_more_often_than_it_has_to() {
+    // each message is reported right before the device hands it out: the
+    // requests that follow bring what was reported
+    let reported = |text: &[u8]| vec![vec![0x83], private_message(text)];
+    let (mc, device) = device_answering(vec![reported(b"a"), reported(b"b"), reported(b"c")]);
+    mc.connect().await.unwrap();
+    mc.start_auto_message_fetching();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(device.commands_with(10).len(), 4);
+    // one reported right behind "no more messages" is asked for
+    let (mc, device) = device_answering(vec![
+        vec![vec![10], vec![0x83]],
+        vec![private_message(b"late")],
+    ]);
+    mc.connect().await.unwrap();
+    let mut events = mc.subscribe();
+    mc.start_auto_message_fetching();
+    assert_eq!(next_message(&mut events).await, "late");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(device.commands_with(10).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_fetch_stopped_while_it_pauses_asks_no_more() {
+    // after a message and after a failure
+    for answer in [private_message(b"hi"), err(2)] {
+        let (mc, device) = device_answering(vec![vec![answer]; 3]);
+        mc.connect().await.unwrap();
+        mc.start_auto_message_fetching();
+        device.settle().await;
+        mc.stop_auto_message_fetching();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(device.commands_with(10).len(), 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_message_on_its_way_is_not_lost_by_a_disconnect() {
     // the device has taken the message out of its queue, the frame is on its
@@ -5178,6 +5416,19 @@ async fn a_link_lost_after_the_session_started_leaves_the_connect_done() {
     assert_eq!(mc.connect().await.unwrap().name, "Node");
     assert!(!mc.is_connected());
     assert_eq!(connection_reports(&mut events), ["connected", "gone"]);
+    // also during the device query
+    let (mc, device) = client_answering_app_start(|| true);
+    let mut events = mc.subscribe();
+    let connect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.connect().await }
+    });
+    device.settle().await;
+    assert_eq!(device.commands(), session_start());
+    device.drop_link().await;
+    assert_eq!(connect.await.unwrap().unwrap().name, "Node");
+    let reports = connection_reports(&mut events);
+    assert_eq!(reports, ["connected", "test_disconnect"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -5193,6 +5444,34 @@ async fn a_connect_starts_the_session_on_its_own_link_only() {
     assert!(matches!(first.await, Err(Error::NotConnected)));
     assert_eq!(device.commands_with(1).len(), 1);
     assert!(mc.is_connected());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_lost_while_a_disconnect_waits_for_a_connect_leaves_the_connect_failed() {
+    // the disconnect came in during the device query and counts, although the
+    // link drops before it takes that down
+    let (mc, device) = client_answering_app_start(|| true);
+    let mut events = mc.subscribe();
+    let connect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.connect().await }
+    });
+    device.settle().await;
+    let disconnect = tokio::spawn({
+        let mc = mc.clone();
+        async move { mc.disconnect().await }
+    });
+    device.settle().await;
+    device.drop_link().await;
+    let connected = connect.await.unwrap();
+    assert!(
+        matches!(connected, Err(Error::NotConnected)),
+        "{connected:?}"
+    );
+    disconnect.await.unwrap().unwrap();
+    assert!(!mc.is_connected());
+    let reports = connection_reports(&mut events);
+    assert_eq!(reports, ["connected", "manual_disconnect"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -5309,7 +5588,7 @@ async fn auto_fetch_reads_what_came_during_a_reconnect() {
     assert_eq!(next_message(&mut events).await, "missed");
     // the session was started anew before the queue was read
     let codes: Vec<u8> = device.commands().iter().map(|c| c[0]).collect();
-    assert_eq!(codes[..4], [1, 10, 1, 10]);
+    assert_eq!(codes[..6], [1, 22, 10, 1, 22, 10]);
 }
 
 #[tokio::test(start_paused = true)]

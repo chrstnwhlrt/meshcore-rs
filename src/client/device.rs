@@ -18,6 +18,14 @@ use crate::types::{
 /// the app name.
 const APP_START: &[u8] = b"\x01\x03      mccli";
 
+/// The `DEVICE_QUERY` frame: the command and the protocol version the client
+/// reads. From version 3 on, the device passes on messages in v3 frames.
+const DEVICE_QUERY: [u8; 2] = [CommandType::DeviceQuery.code(), 0x03];
+
+/// How long `APP_START` and the device query may take each when a session
+/// starts (as meshcore_py).
+const SESSION_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// A coordinate in millionths of a degree as the firmware reports it after
 /// `CMD_SET_ADVERT_LATLON`: it keeps the degrees as a `double` and multiplies
 /// them back, cutting off the fraction, so some values come back a millionth
@@ -70,31 +78,39 @@ impl MeshCore {
     /// Starts the session (`CMD_APP_START`) and returns the device's own
     /// information. Also stops a contact list the device is still sending.
     pub async fn send_appstart(&self) -> Result<SelfInfo> {
-        self.app_start(None, self.default_timeout()).await
-    }
-
-    /// `APP_START`; with `link`, only on the link of that generation (the one
-    /// a connect or reconnect opened, whose session it starts), so on another
-    /// one it fails with [`Error::NotConnected`].
-    pub(crate) async fn app_start(&self, link: Option<u64>, timeout: Duration) -> Result<SelfInfo> {
-        let mut turn = self.turn().await;
-        turn.link = link;
         let reply = reply!(Event::SelfInfo(info) => (**info).clone());
-        let (info, _) = turn.request(APP_START, timeout, reply).await?;
-        Ok(info)
+        self.request(APP_START, self.default_timeout(), reply).await
     }
 
-    /// Queries the firmware (`CMD_DEVICE_QUERY`, protocol version 3). Messages
-    /// the device receives from then on until it restarts come as v3 frames,
-    /// with SNR.
+    /// Starts the session on the link with generation `link`, which a connect
+    /// or `reconnect` opened (on another one it fails with
+    /// [`Error::NotConnected`]), as meshcore_py: `APP_START`, whose answer this
+    /// returns, then a device query. That may fail, and a reconnect sends it
+    /// also after an `APP_START` without an answer.
+    pub(super) async fn start_session(&self, link: u64, reconnect: bool) -> Result<SelfInfo> {
+        // In one turn: no command that waits gets in between, which this would
+        // wait for (a contact list, or one nobody polls).
+        let mut turn = self.turn().await;
+        turn.link = Some(link);
+        let reply = reply!(Event::SelfInfo(info) => (**info).clone());
+        let started = turn.request(APP_START, SESSION_TIMEOUT, reply).await;
+        if started.is_ok() || reconnect {
+            let reply = reply!(Event::DeviceInfo(_) => ());
+            if let Err(err) = turn.request(&DEVICE_QUERY, SESSION_TIMEOUT, reply).await {
+                log::debug!(target: "meshcore", "no answer to the device query: {err}");
+            }
+        }
+        started.map(|(info, _)| info)
+    }
+
+    /// Queries the firmware (`CMD_DEVICE_QUERY`, protocol version 3), as every
+    /// [`connect`](Self::connect) and automatic reconnect does. Messages the
+    /// device receives from then on until it restarts come as v3 frames, with
+    /// SNR.
     pub async fn send_device_query(&self) -> Result<DeviceInfo> {
-        let frame = [CommandType::DeviceQuery.code(), 0x03];
-        self.request(
-            &frame,
-            self.default_timeout(),
-            reply!(Event::DeviceInfo(info) => (**info).clone()),
-        )
-        .await
+        let reply = reply!(Event::DeviceInfo(info) => (**info).clone());
+        self.request(&DEVICE_QUERY, self.default_timeout(), reply)
+            .await
     }
 
     /// Runs a CLI command (at least 2 bytes) on the device (firmware code 14
@@ -572,32 +588,17 @@ impl MeshCore {
         .await
     }
 
-    /// Adds data (not empty) to the signing session. A missing reply after
-    /// 5 s is taken as received (as meshcore_py).
+    /// Adds data (not empty) to the signing session. The device has 5 s to
+    /// confirm it (as in meshcore_py); without that it may lack the data.
     pub async fn sign_data(&self, chunk: &[u8]) -> Result<()> {
         if chunk.is_empty() {
             return Err(Error::invalid("the chunk to sign is empty"));
         }
         let mut frame = vec![CommandType::SignData.code()];
         frame.extend_from_slice(chunk);
-        match self
-            .request(
-                &frame,
-                Duration::from_secs(5),
-                reply!(Event::Ok { .. } => ()),
-            )
+        let confirmed = reply!(Event::Ok { .. } => ());
+        self.request(&frame, Duration::from_secs(5), confirmed)
             .await
-        {
-            Err(Error::Timeout) => {
-                log::warn!(
-                    target: "meshcore",
-                    "sign_data OK response not received (timeout), but continuing - data may \
-                     have been processed by device"
-                );
-                Ok(())
-            }
-            other => other,
-        }
     }
 
     /// Ends the signing session and returns the signature. Without a timeout
@@ -698,6 +699,7 @@ impl MeshCore {
     /// The firmware turns its links off first and may not answer (from 1.17 on
     /// it never does), so a missing reply counts as done once the command went
     /// out, also one that is not waited for (with a timeout around this).
+    /// Whether it worked shows when the device is back: it has a new key then.
     pub async fn confirm_factory_reset(&self, token: &str) -> Result<()> {
         {
             let mut stored = super::lock(&self.inner.factory_reset_token);

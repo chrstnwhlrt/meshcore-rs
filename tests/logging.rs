@@ -172,8 +172,8 @@ async fn command_without_a_link() {
 
 /// Input refused before sending is an error and logs nothing. meshcore_py's
 /// `send_trace` logs "Invalid path format: ..." for a path it cannot read,
-/// and its `send_msg_with_retry` sends a text the firmware does not take and
-/// logs "Failed to send message: ..." for each attempt.
+/// and its `send_msg_with_retry` "Failed to send message: 161 bytes, the limit
+/// is 160".
 async fn refused_input(mc: &MeshCore, key: &PublicKey) {
     let lines = lines_of(async {
         for path in ["abc", "23,zz", "2301,5f"] {
@@ -435,24 +435,73 @@ async fn anonymous_requests() {
     );
 }
 
-/// A chunk to sign the device refuses ends the signing.
-async fn refused_sign_chunk() {
+/// A chunk to sign that the device refuses or does not confirm ends the
+/// signing.
+async fn sign_chunks_that_fail() {
     let chunks = AtomicU32::new(0);
     let (mc, _device) = client(Options::default(), move |cmd| match cmd[0] {
         33 => vec![[&[19u8, 0][..], &8192u32.to_le_bytes()].concat()],
-        34 if chunks.fetch_add(1, Ordering::SeqCst) == 0 => vec![ok()],
-        34 => vec![err(4)],
+        34 => match chunks.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![ok()],
+            1 => vec![err(4)],
+            _ => vec![],
+        },
         _ => vec![],
     });
     mc.connect().await.unwrap();
     let lines = lines_of(async {
         let signed = mc.sign(&[1; 300], 120, None).await;
         assert!(matches!(signed, Err(Error::Device(ErrorCode::BadState))));
+        let signed = mc.sign(&[1; 10], 120, None).await;
+        assert!(matches!(signed, Err(Error::Timeout)));
     })
     .await;
     assert_eq!(
         lines,
-        ["ERROR:Error sending chunk 2/3: {'error_code': 4, 'code_string': 'ERR_CODE_BAD_STATE'}"]
+        [
+            "ERROR:Error sending chunk 2/3: {'error_code': 4, 'code_string': 'ERR_CODE_BAD_STATE'}",
+            "ERROR:Error sending chunk 1/1: {'reason': 'no_event_received'}"
+        ]
+    );
+}
+
+/// The automatic message fetching gives up after five failures in a row, and
+/// ends without a line when the link is gone.
+async fn fetching_that_gives_up() {
+    let requests = AtomicU32::new(0);
+    let (mc, device) = client(Options::default(), move |cmd| match cmd[0] {
+        10 if requests.fetch_add(1, Ordering::SeqCst) < 5 => vec![err(4)],
+        _ => vec![],
+    });
+    mc.connect().await.unwrap();
+    let lines = lines_of(async {
+        mc.start_auto_message_fetching();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "WARN:Fetching messages keeps failing, giving up: {'error_code': 4, 'code_string': \
+             'ERR_CODE_BAD_STATE'}"
+        ]
+    );
+    // no answer from here on
+    let lines = lines_of(async {
+        device.push(vec![0x83]).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        device.push(vec![0x83]).await;
+        device.settle().await;
+        device.drop_link().await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+    .await;
+    assert_eq!(
+        lines,
+        [
+            "WARN:Fetching messages keeps failing, giving up: {'reason': 'no_event_received'}",
+            "INFO:connection lost: test_disconnect"
+        ]
     );
 }
 
@@ -595,23 +644,6 @@ async fn unreadable_push() {
         lines,
         [
             "ERROR:Error parsing binary PUSHED_TELEMETRY response: protocol error: invalid_frame_length"
-        ]
-    );
-}
-
-/// A chunk to sign that gets no answer counts as received after 5 s.
-async fn unanswered_sign_chunk(mc: &MeshCore) {
-    let lines = lines_of(async {
-        let started = tokio::time::Instant::now();
-        mc.sign_data(&[1; 10]).await.unwrap();
-        assert_eq!(started.elapsed().as_secs(), 5);
-    })
-    .await;
-    assert_eq!(
-        lines,
-        [
-            "WARN:sign_data OK response not received (timeout), but continuing - data may have \
-             been processed by device"
         ]
     );
 }
@@ -800,7 +832,8 @@ async fn lines_read_as_meshcore_py() {
     contact_updates_that_fail().await;
     paths_not_set_back().await;
     anonymous_requests().await;
-    refused_sign_chunk().await;
+    sign_chunks_that_fail().await;
+    fetching_that_gives_up().await;
     retries_without_the_reset().await;
     unreadable_neighbours().await;
     unreadable_answers().await;
@@ -833,7 +866,6 @@ async fn lines_read_as_meshcore_py() {
     unknown_mma_type(&mc, &key).await;
     unreadable_mma_series().await;
     hints_at_sync_variants(&mc, &key).await;
-    unanswered_sign_chunk(&mc).await;
     unreadable_replies(&device).await;
     lagging_subscriber(&mc, &device).await;
 

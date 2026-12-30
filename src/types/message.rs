@@ -62,9 +62,9 @@ pub struct ContactMessage {
     /// The text.
     pub text: String,
     /// SNR in dB of the received packet (v3 frames only: of messages the
-    /// device received after
-    /// [`MeshCore::send_device_query`](crate::MeshCore::send_device_query)
-    /// asked for protocol version 3).
+    /// device received since an app asked for them, as
+    /// [`MeshCore::connect`](crate::MeshCore::connect) does, until it
+    /// restarts).
     pub snr: Option<f32>,
 }
 
@@ -82,9 +82,9 @@ pub struct ChannelMessage {
     /// The text, usually `"sender: message"`.
     pub text: String,
     /// SNR in dB of the received packet (v3 frames only: of messages the
-    /// device received after
-    /// [`MeshCore::send_device_query`](crate::MeshCore::send_device_query)
-    /// asked for protocol version 3).
+    /// device received since an app asked for them, as
+    /// [`MeshCore::connect`](crate::MeshCore::connect) does, until it
+    /// restarts).
     pub snr: Option<f32>,
     /// Hash of timestamp and text, computed when channel log decryption is
     /// on, to find the packet in the RX log (meshcore_py reports it for v3

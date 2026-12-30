@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bus::{Body, Bus, Call, Interfaces, Program, Properties, Service, Value};
 
-use crate::common::{err, self_info_frame};
+use crate::common::{device_info_frame, err, self_info_frame};
 
 /// The companion's address and name.
 pub const ADDRESS: &str = "AA:BB:CC:DD:EE:FF";
@@ -104,6 +104,7 @@ pub fn answer(frame: &[u8]) -> Reaction {
     let reply = match frame[0] {
         1 => self_info_frame("Node"),
         20 => vec![12, 0xd4, 0x0d],
+        22 => device_info_frame(1),
         _ => err(1),
     };
     Reaction::new(vec![reply], Then::Confirm)

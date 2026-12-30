@@ -26,8 +26,6 @@ const T: u32 = 1_700_000_000;
 /// sends, what this library sends), each frame as hex. The README lists
 /// these differences.
 const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
-    // The factory reset carries the text the firmware requires.
-    ("factory_reset", &["33"], &["337265736574"]),
     // Frequency and bandwidth are rounded; meshcore_py cuts off the rest after a
     // float multiplication.
     (
@@ -341,17 +339,6 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
     // otherwise or take for an unknown command, are refused.
     ("custom_var_colon", &["29613a623a63"], &[]),
     ("empty_message", &["02000000f15365111111111111"], &[]),
-    (
-        "message_too_long",
-        &[concat!(
-            "02000000f153651111111111117878787878787878787878787878787878787878787878",
-            "787878787878787878787878787878787878787878787878787878787878787878787878",
-            "787878787878787878787878787878787878787878787878787878787878787878787878",
-            "787878787878787878787878787878787878787878787878787878787878787878787878",
-            "787878787878787878787878787878787878787878787878787878787878"
-        )],
-        &[],
-    ),
     ("message_nul", &["02000000f15365111111111111610062"], &[]),
     (
         "channel_message_too_long",
@@ -476,18 +463,6 @@ const DEVIATIONS: &[(&str, &[&str], &[&str])] = &[
     (
         "password_nul",
         &["1a11111111111111111111111111111111111111111111111111111111111111117061007373"],
-        &[],
-    ),
-    // A command longer than the firmware takes is refused.
-    (
-        "command_too_long",
-        &[concat!(
-            "12aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        )],
         &[],
     ),
 ];
@@ -729,6 +704,7 @@ async fn act(case: &str, mc: &MeshCore) {
     let sixteen: [u8; 16] = core::array::from_fn(|n| n as u8);
     match case {
         // the device
+        "connect" => drop(mc.connect().await),
         "appstart" => drop(mc.send_appstart().await),
         "device_query" => drop(mc.send_device_query().await),
         "get_bat" => drop(mc.get_bat().await),
@@ -797,6 +773,8 @@ async fn act(case: &str, mc: &MeshCore) {
         "export_self" => drop(mc.export_contact(None).await),
         "export_contact" => drop(mc.export_contact(Some(&key)).await),
         "import_contact" => drop(mc.import_contact(&[0xaa; 98]).await),
+        "import_contact_longest" => drop(mc.import_contact(&[0xaa; 175]).await),
+        "command_too_long" => drop(mc.import_contact(&[0xaa; 176]).await),
         "remove_contact" => drop(mc.remove_contact(&key).await),
         "update_contact" => drop(mc.update_contact(&cached(&key), None).await),
         "update_contact_lastmod" => drop(mc.update_contact(&cached(&key), Some(7000)).await),
@@ -859,6 +837,12 @@ async fn act(case: &str, mc: &MeshCore) {
         "auto_fetch" => mc.start_auto_message_fetching(),
         "send_msg" => drop(mc.send_msg(key, "hi", Some(T), 0).await),
         "send_msg_attempt" => drop(mc.send_msg(key, "hi", Some(T), 2).await),
+        "send_msg_longest" => drop(mc.send_msg(key, &"x".repeat(160), Some(T), 0).await),
+        "message_too_long" => drop(mc.send_msg(key, &"x".repeat(161), Some(T), 0).await),
+        "message_too_long_in_bytes" => drop(mc.send_msg(key, &"ż".repeat(81), Some(T), 0).await),
+        "retry_message_too_long" => {
+            drop(mc.send_msg_with_retry(key, &"x".repeat(161), retry).await);
+        }
         "send_cmd_repeater" => {
             drop(
                 mc.send_cmd(key, "ver", Some(T), Some(ContactType::Repeater))
@@ -1133,9 +1117,7 @@ async fn act(case: &str, mc: &MeshCore) {
         "custom_var_without_name" => drop(mc.set_custom_var("", "1").await),
         "custom_var_colon" => drop(mc.set_custom_var("a:b", "c").await),
         "custom_var_too_short" => drop(mc.set_custom_var("a", "").await),
-        "command_too_long" => drop(mc.import_contact(&[0xaa; 176]).await),
         "empty_message" => drop(mc.send_msg(key, "", Some(T), 0).await),
-        "message_too_long" => drop(mc.send_msg(key, &"x".repeat(161), Some(T), 0).await),
         "fifth_attempt_too_long" => drop(mc.send_msg(key, &"x".repeat(159), Some(T), 4).await),
         "empty_node_command"
         | "node_command_too_long"

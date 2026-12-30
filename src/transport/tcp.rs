@@ -14,10 +14,9 @@ use crate::transport::{
     BoxFuture, FrameWriter, LINK_CAPACITY, Link, StreamWriter, Transport, spawn_stream_reader,
 };
 
-/// When the next frame would make this many more sent than received, the
-/// connection is taken for dead instead of sending it (as meshcore_py's TCP
-/// transport does).
-const NO_RESPONSE_THRESHOLD: u32 = 5;
+/// The most frames that go out without one coming in. Instead of sending the
+/// next, the connection is taken for dead (as in meshcore_py's TCP transport).
+const MAX_UNANSWERED: u32 = 4;
 
 /// Connects over TCP.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,17 +59,16 @@ impl Transport for TcpTransport {
             stream.set_nodelay(true)?;
             let (reader, writer) = stream.into_split();
             let (sender, events) = mpsc::channel(LINK_CAPACITY);
-            let received = Arc::new(AtomicU32::new(0));
+            let unanswered = Arc::new(AtomicU32::new(0));
             let reader_task =
-                spawn_stream_reader(reader, sender.clone(), "tcp", Some(Arc::clone(&received)));
+                spawn_stream_reader(reader, sender.clone(), "tcp", Some(Arc::clone(&unanswered)));
             log::info!(target: "meshcore", "TCP Connection started");
             Ok(Link {
                 info: target,
                 events,
                 writer: Box::new(TcpWriter {
                     stream: StreamWriter::new(writer, "tcp", reader_task, sender),
-                    sent: 0,
-                    received,
+                    unanswered,
                 }),
             })
         })
@@ -83,8 +81,9 @@ impl Transport for TcpTransport {
 
 struct TcpWriter {
     stream: StreamWriter<OwnedWriteHalf>,
-    sent: u32,
-    received: Arc<AtomicU32>,
+    /// The frames sent since the last one received. Any frame shows that the
+    /// link is alive, also one the device sends unasked.
+    unanswered: Arc<AtomicU32>,
 }
 
 impl FrameWriter for TcpWriter {
@@ -92,14 +91,11 @@ impl FrameWriter for TcpWriter {
         Box::pin(async move {
             // A frame that does not fit is refused and does not count as sent.
             let framed = encode(frame)?;
-            self.sent = self.sent.wrapping_add(1);
-            let received = self.received.load(Ordering::Relaxed);
-            // More frames received than sent (pushes) counts as answered.
-            if self.sent.saturating_sub(received) >= NO_RESPONSE_THRESHOLD {
+            let unanswered = 1 + self.unanswered.fetch_add(1, Ordering::Relaxed);
+            if unanswered > MAX_UNANSWERED {
                 log::debug!(
                     target: "meshcore",
-                    "TCP link taken for dead: {} frames sent, {received} received",
-                    self.sent
+                    "TCP link taken for dead: {MAX_UNANSWERED} frames without an answer"
                 );
                 self.stream.report_lost("tcp_no_response".into()).await;
                 return Err(Error::ConnectionLost);

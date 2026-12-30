@@ -252,6 +252,7 @@ OTHER_PARAMS = {
 # device refuses or leaves unanswered])
 CASES = [
     # the device
+    ("connect", False, lambda mc, c: mc.connect()),
     ("appstart", False, lambda mc, c: c.send_appstart()),
     ("device_query", False, lambda mc, c: c.send_device_query()),
     ("get_bat", False, lambda mc, c: c.get_bat()),
@@ -301,6 +302,9 @@ CASES = [
     ("export_self", False, lambda mc, c: c.export_contact()),
     ("export_contact", False, lambda mc, c: c.export_contact(KEY)),
     ("import_contact", False, lambda mc, c: c.import_contact(bytes([0xAA]) * 98)),
+    # the longest command the firmware takes, and one longer that is not sent
+    ("import_contact_longest", False, lambda mc, c: c.import_contact(bytes([0xAA]) * 175)),
+    ("command_too_long", False, lambda mc, c: c.import_contact(bytes([0xAA]) * 176)),
     ("remove_contact", False, lambda mc, c: c.remove_contact(KEY)),
     ("update_contact", True, lambda mc, c: c.update_contact(mc.contacts[KEY.hex()])),
     ("update_contact_lastmod", True, lambda mc, c: c.update_contact(mc.contacts[KEY.hex()], lastmod=7000)),
@@ -321,6 +325,11 @@ CASES = [
     ("auto_fetch", False, lambda mc, c: mc.start_auto_message_fetching()),
     ("send_msg", False, lambda mc, c: c.send_msg(KEY, "hi", T)),
     ("send_msg_attempt", False, lambda mc, c: c.send_msg(KEY, "hi", T, attempt=2)),
+    # the longest text the firmware takes, and longer ones that are not sent
+    ("send_msg_longest", False, lambda mc, c: c.send_msg(KEY, "x" * 160, T)),
+    ("message_too_long", False, lambda mc, c: c.send_msg(KEY, "x" * 161, T)),
+    ("message_too_long_in_bytes", False, lambda mc, c: c.send_msg(KEY, "ż" * 81, T)),
+    ("retry_message_too_long", False, lambda mc, c: c.send_msg_with_retry(KEY, "x" * 161, timestamp=T)),
     ("send_cmd_repeater", False, lambda mc, c: c.send_cmd(KEY, "ver", T, dst_type=2)),
     ("send_cmd_chat", False, lambda mc, c: c.send_cmd(KEY, "ver", T, dst_type=1)),
     ("send_cmd_contact", True, lambda mc, c: c.send_cmd(mc.contacts[KEY2.hex()], "ver", T)),
@@ -487,9 +496,7 @@ CASES = [
     ("custom_var_without_name", False, lambda mc, c: c.set_custom_var("", "1")),
     ("custom_var_colon", False, lambda mc, c: c.set_custom_var("a:b", "c")),
     ("custom_var_too_short", False, lambda mc, c: c.set_custom_var("a", "")),
-    ("command_too_long", False, lambda mc, c: c.import_contact(bytes([0xAA]) * 176)),
     ("empty_message", False, lambda mc, c: c.send_msg(KEY, "", T)),
-    ("message_too_long", False, lambda mc, c: c.send_msg(KEY, "x" * 161, T)),
     ("fifth_attempt_too_long", False, lambda mc, c: c.send_msg(KEY, "x" * 159, T, attempt=4)),
     ("empty_node_command", False, lambda mc, c: c.send_cmd(KEY, "", T, dst_type=2)),
     ("node_command_too_long", False, lambda mc, c: c.send_cmd(KEY, "x" * 161, T, dst_type=2)),

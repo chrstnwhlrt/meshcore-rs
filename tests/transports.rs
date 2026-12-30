@@ -23,6 +23,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// `APP_START` as the client sends it.
 const APP_START: &[u8] = b"\x01\x03      mccli";
 
+/// The device query, with which the client goes on.
+const DEVICE_QUERY: &[u8] = &[22, 3];
+
 /// What the simulated device does with a command.
 enum Reply {
     /// Writes these chunks, one write each.
@@ -177,8 +180,9 @@ async fn tcp_session_end_to_end() {
     assert!(matches!(mc.get_time().await, Err(Error::Device(_))));
     mc.disconnect().await.unwrap();
     assert!(!mc.is_connected());
-    assert_eq!(device.commands()[0], APP_START);
-    assert_eq!(device.commands().len(), 3);
+    let session_start = [APP_START, DEVICE_QUERY];
+    assert_eq!(device.commands()[..2], session_start);
+    assert_eq!(device.commands()[2..], [[20], [5]]);
 }
 
 #[tokio::test]
@@ -268,39 +272,42 @@ async fn tcp_reconnects_and_restarts_the_session() {
     assert!(reconnected);
     assert_eq!(device.connections.load(Ordering::SeqCst), 2);
     assert_eq!(mc.get_bat().await.unwrap().level, 3540);
-    let app_starts = device
-        .commands()
-        .iter()
-        .filter(|c| c.as_slice() == APP_START)
-        .count();
-    assert_eq!(app_starts, 2);
+    let start = [APP_START, DEVICE_QUERY].map(<[u8]>::to_vec);
+    let commands = [&start[..], &[vec![5]], &start[..], &[vec![20]]].concat();
+    assert_eq!(device.commands(), commands);
 }
 
 #[tokio::test]
 async fn tcp_link_without_answers_is_dropped_after_five_frames() {
-    // answers the session start, then nothing
+    // answers the session start, then nothing; what came before without being
+    // asked for (here right before the answer) does not count, as in meshcore_py
     let device = TcpDevice::start(|command| match command.first() {
         Some(1) => answer(command),
+        Some(22) => {
+            let pushes = framed(&[0x83]).repeat(20);
+            let info = framed(&device_info_frame(1));
+            Reply::Write(vec![[pushes, info].concat()])
+        }
         _ => Reply::Write(vec![]),
     })
     .await;
     let mc = device.connect(quick_options()).await;
     let mut events = mc.subscribe();
-    // APP_START was answered; four more frames go out unanswered
+    // four frames go out unanswered
     for _ in 0..4 {
         assert!(matches!(mc.get_bat().await, Err(Error::Timeout)));
     }
-    // the fifth unanswered frame is not sent, the link is taken for dead
+    // the fifth is not sent, the link is taken for dead
     assert!(matches!(mc.get_bat().await, Err(Error::ConnectionLost)));
     assert_eq!(disconnected(&mut events).await, "tcp_no_response");
     assert!(!mc.is_connected());
-    assert_eq!(device.commands().len(), 5);
+    assert_eq!(device.commands().len(), 6);
 }
 
 #[tokio::test]
 async fn tcp_factory_reset_that_is_not_sent_is_not_done() {
     let device = TcpDevice::start(|command| match command.first() {
-        Some(1) => answer(command),
+        Some(1 | 22) => answer(command),
         _ => Reply::Write(vec![]),
     })
     .await;
@@ -314,14 +321,14 @@ async fn tcp_factory_reset_that_is_not_sent_is_not_done() {
         mc.confirm_factory_reset(&token).await,
         Err(Error::ConnectionLost)
     ));
-    assert_eq!(device.commands().len(), 5);
+    assert_eq!(device.commands().len(), 6);
 }
 
 #[tokio::test]
 async fn tcp_pushes_count_as_answers() {
     // the device never answers commands but keeps sending pushes
     let device = TcpDevice::start(|command| match command.first() {
-        Some(1) => answer(command),
+        Some(1 | 22) => answer(command),
         _ => Reply::Write(vec![framed(&[0x83])]),
     })
     .await;
@@ -468,7 +475,7 @@ mod serial {
         mc.disconnect().await.unwrap();
         assert!(!mc.is_connected());
         let commands = device.commands.lock().unwrap().clone();
-        assert_eq!(commands, [APP_START.to_vec(), vec![20]]);
+        assert_eq!(commands, [APP_START, DEVICE_QUERY, &[20]]);
     }
 
     #[cfg(target_os = "linux")]

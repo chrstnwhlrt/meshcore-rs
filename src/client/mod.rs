@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
@@ -57,9 +57,6 @@ impl Default for Options {
     }
 }
 
-/// How long `APP_START` may take when connecting (as meshcore_py).
-const APPSTART_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// How long a link may take to close before a new one is opened anyway. BlueZ
 /// takes a link down 2 s after it is asked to.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -70,8 +67,6 @@ const LAST_REPLY_WAIT: Duration = Duration::from_millis(500);
 
 struct LinkHandle {
     generation: u64,
-    /// A disconnect is taking it down: no more commands go out on it.
-    leaving: bool,
     reader_task: JoinHandle<()>,
     /// Frames for the task that writes them. It owns the writer, so a write
     /// goes on when its command is given up, and holds nothing up when the
@@ -125,6 +120,9 @@ struct Connection {
     /// Counts every link opened and every close on purpose: a connect or
     /// reconnect under way stands down once it moved on.
     generation: u64,
+    /// The generation of the last link that was up when a disconnect came in
+    /// (0: none): no more commands go out on it.
+    left: u64,
     /// Whether the last event about the connection was [`Event::Connected`].
     /// A lost link is not reported while the client reconnects.
     reported_up: bool,
@@ -144,7 +142,8 @@ impl Connection {
     /// it down; with `generation`, only the link of that generation.
     fn usable_link(&self, generation: Option<u64>) -> Option<&LinkHandle> {
         self.link.as_ref().filter(|link| {
-            !link.leaving && generation.is_none_or(|wanted| wanted == link.generation)
+            link.generation != self.left
+                && generation.is_none_or(|wanted| wanted == link.generation)
         })
     }
 
@@ -195,10 +194,9 @@ impl Connection {
 /// The automatic message fetching.
 struct Fetching {
     task: JoinHandle<()>,
-    /// Wakes the task once a new link's session started.
-    kick: Arc<Notify>,
-    /// Once this is dropped, the task ends, after a message it is fetching.
-    _go_on: watch::Sender<()>,
+    /// Told when a new link's session started. Once this is dropped, the task
+    /// ends, after a message it is fetching.
+    sessions: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -594,31 +592,36 @@ impl MeshCore {
         result.map(|_| client)
     }
 
-    /// Opens the link and starts the session with `APP_START`. A link that is
-    /// up is closed first, at once, so a reply on its way is lost, and
-    /// reported gone (`manual_disconnect`) before the new one is reported up;
-    /// automatic message fetching goes on, as in meshcore_py, and reads what
-    /// came while no link was up. Given up (its future dropped) while it opens
-    /// the link, it leaves the client disconnected; given up later, it leaves
-    /// the link up.
+    /// Opens the link and starts the session as meshcore_py: with `APP_START`,
+    /// whose answer it returns, and a device query, from which on the device
+    /// adds the SNR to the messages it receives. The query has 2 s for its
+    /// answer, which comes as [`Event::DeviceInfo`]; `connect` does without it.
+    ///
+    /// A link that is up is closed first, at once, so a reply on its way is
+    /// lost, and reported gone (`manual_disconnect`) before the new one is
+    /// reported up; automatic message fetching goes on, as in meshcore_py, and
+    /// reads what came while no link was up. Given up (its future dropped)
+    /// while it opens the link, it leaves the client disconnected; given up
+    /// later, it leaves the link up.
     ///
     /// # Errors
     ///
     /// The link cannot be opened, or the device does not answer `APP_START`
-    /// (the link is taken down again then). Automatic message fetching stays
-    /// on either way and goes on with the next `connect` that works.
-    /// [`Error::NotConnected`] or [`Error::ConnectionLost`] when a
+    /// within 2 s (the link is taken down again then). Automatic message
+    /// fetching stays on either way and goes on with the next `connect` that
+    /// works. [`Error::NotConnected`] or [`Error::ConnectionLost`] when a
     /// `disconnect` or another `connect` came in meanwhile, which counts then,
-    /// also a `disconnect` that waits for the answer to `APP_START`.
+    /// also a `disconnect` that waits for the answer to `APP_START` or to the
+    /// device query.
     pub async fn connect(&self) -> Result<SelfInfo> {
         let (before, closed) = self.take_down(None);
         let _ = tokio::time::timeout(CLOSE_WAIT, closed).await;
         let generation = open_link(&Arc::downgrade(&self.inner), before, false).await?;
-        match self.app_start(Some(generation), APPSTART_TIMEOUT).await {
+        match self.start_session(generation, false).await {
             // A disconnect or another connect that came in meanwhile counts
             // and takes the link down itself (a disconnect also when it let
-            // the answer come first). A link that dropped after the answer is
-            // lost as any other.
+            // an answer come first). A link that dropped after the answer to
+            // APP_START is lost as any other.
             Ok(_) if self.superseded(generation) => Err(Error::NotConnected),
             Err(err) if self.superseded(generation) => Err(err),
             Ok(info) => {
@@ -683,20 +686,20 @@ impl MeshCore {
     }
 
     /// Whether a disconnect or another connect came in after the link with
-    /// `generation` was opened: it took the link down, or a disconnect takes
-    /// it down now.
+    /// `generation` was opened: it took the link down, or a disconnect waits to
+    /// do so (also when the link dropped meanwhile).
     fn superseded(&self, generation: u64) -> bool {
         let connection = lock(&self.inner.connection);
-        connection.generation != generation || connection.link.as_ref().is_some_and(|l| l.leaving)
+        connection.generation != generation || connection.left == generation
     }
 
     /// Lets no more commands go out on the link that is up; returns its
     /// generation.
     fn leave_link(&self) -> Option<u64> {
         let mut connection = lock(&self.inner.connection);
-        let link = connection.link.as_mut()?;
-        link.leaving = true;
-        Some(link.generation)
+        let generation = connection.link.as_ref()?.generation;
+        connection.left = generation;
+        Some(generation)
     }
 
     /// Takes the link down, stops an attempt to open one, and reports the
@@ -1074,27 +1077,18 @@ impl MeshCore {
     /// as message events, so subscribe before), once right away, and again
     /// after every [`connect`](Self::connect) and automatic reconnect: the
     /// device reports only messages that arrive while an app is connected.
+    ///
+    /// After a request that fails it asks again half a second later, as
+    /// meshcore_py does. After the fifth in a row it gives up, with a line in
+    /// the log, until the device reports messages again or a new link is up.
+    ///
     /// Must be called inside a Tokio runtime.
     pub fn start_auto_message_fetching(&self) {
-        let weak = Arc::downgrade(&self.inner);
-        let mut sub = self.subscribe();
-        let kick = Arc::new(Notify::new());
-        let (go_on, mut stopped) = watch::channel(());
-        let task = tokio::spawn({
-            let kick = Arc::clone(&kick);
-            async move {
-                while fetch_queued(&weak, &mut stopped).await {
-                    let cause = until(stopped.changed(), next_fetch_cause(&mut sub, &kick)).await;
-                    if cause != Some(true) {
-                        break;
-                    }
-                }
-            }
-        });
+        let (sessions, started) = watch::channel(());
+        let fetching = auto_fetch(Arc::downgrade(&self.inner), self.subscribe(), started);
         lock(&self.inner.background).auto_fetch = Some(Fetching {
-            task,
-            kick,
-            _go_on: go_on,
+            task: tokio::spawn(fetching),
+            sessions,
         });
     }
 
@@ -1261,7 +1255,6 @@ fn take_link(
     tokio::spawn(write_link(link.writer, outgoing, close, closing));
     connection.link = Some(LinkHandle {
         generation,
-        leaving: false,
         reader_task,
         frames,
         _keep_open: keep_open,
@@ -1333,18 +1326,13 @@ fn spawn_reader(
 /// it stops.
 fn link_lost(inner: &Arc<Inner>, generation: u64, reason: String) {
     let mut connection = lock(&inner.connection);
-    let Some(leaving) = connection
-        .link
-        .as_ref()
-        .filter(|link| link.generation == generation)
-        .map(|link| link.leaving)
-    else {
+    if !connection.has_link(generation) {
         return;
-    };
+    }
     inner.dispatcher.set_link(0);
     connection.close_link();
     log::info!(target: "meshcore", "connection lost: {reason}");
-    if leaving {
+    if connection.left == generation {
         return;
     }
     if inner.options.auto_reconnect && inner.options.max_reconnect_attempts > 0 {
@@ -1387,12 +1375,12 @@ async fn reconnect(weak: Weak<Inner>, lost: u64, reason: String) {
         };
         let Some(inner) = weak.upgrade() else { return };
         let client = MeshCore::in_background(inner);
-        // Every new link starts with APP_START, as in meshcore_py: it stops a
-        // contact list the device may still be sending and refreshes the self
+        // Every new link starts a session, as in meshcore_py: APP_START stops
+        // a contact list the device may still be sending and refreshes the self
         // info. A failure is logged in words of its own: meshcore_py's
         // "Reconnect callback failed" comes only from an exception, which its
         // APP_START does not raise.
-        if let Err(err) = client.app_start(Some(generation), APPSTART_TIMEOUT).await {
+        if let Err(err) = client.start_session(generation, true).await {
             log::warn!(
                 target: "meshcore",
                 "could not start the session after reconnecting: {err}"
@@ -1470,43 +1458,82 @@ async fn wait_response<T>(
 /// messages that arrive while an app is connected.
 fn kick_auto_fetch(inner: &Inner) {
     if let Some(fetching) = &lock(&inner.background).auto_fetch {
-        fetching.kick.notify_one();
+        fetching.sessions.send_replace(());
     }
 }
 
-/// Reads the device's message queue for the automatic message fetching;
-/// `false` once the client is gone or the fetching was stopped (the sender of
-/// `stopped` goes then).
-async fn fetch_queued(weak: &Weak<Inner>, stopped: &mut watch::Receiver<()>) -> bool {
-    let Some(inner) = weak.upgrade() else {
-        return false;
-    };
-    let client = MeshCore::in_background(inner);
-    while stopped.has_changed().is_ok() {
-        match client.get_msg().await {
+/// How many requests in a row may fail before the automatic message fetching
+/// gives up (as meshcore_py).
+const FETCH_ATTEMPTS: u32 = 5;
+
+/// How long it waits after a request that failed (as meshcore_py).
+const FETCH_RETRY_PAUSE: Duration = Duration::from_millis(500);
+
+/// How long it waits after a message, so that other commands get their turn
+/// (as meshcore_py).
+const FETCH_PAUSE: Duration = Duration::from_millis(100);
+
+/// The automatic message fetching: reads the device's message queue right
+/// away, whenever the device reports messages and when a new link's session
+/// started, until it is stopped (the sender of `sessions` goes then) or the
+/// client is gone.
+async fn auto_fetch(
+    weak: Weak<Inner>,
+    mut events: Subscription,
+    mut sessions: watch::Receiver<()>,
+) {
+    let mut failures = 0;
+    while sessions.has_changed().is_ok() {
+        // The requests from here on bring what was reported so far.
+        while events.try_recv().is_some() {}
+        sessions.mark_unchanged();
+        let Some(inner) = weak.upgrade() else { return };
+        let message = MeshCore::in_background(inner).get_msg().await;
+        let failure = match message {
             Ok(Some(_)) => {
-                let pause = tokio::time::sleep(Duration::from_millis(100));
-                until(stopped.changed(), pause).await;
+                failures = 0;
+                until(sessions.changed(), tokio::time::sleep(FETCH_PAUSE)).await;
+                continue;
             }
-            Ok(None) => return true,
-            Err(err) => {
-                log::debug!(target: "meshcore", "stopped fetching messages: {err}");
-                return true;
+            // An error reply may answer another command that was given up, and
+            // the messages behind one that cannot be read may be fine.
+            Err(err @ (Error::Timeout | Error::Device(_) | Error::Protocol(_))) => {
+                failures += 1;
+                if failures < FETCH_ATTEMPTS {
+                    until(sessions.changed(), tokio::time::sleep(FETCH_RETRY_PAUSE)).await;
+                    continue;
+                }
+                Some(err)
             }
+            // The queue is empty, or the link is gone: the next one's session
+            // goes on.
+            Ok(None) | Err(_) => None,
+        };
+        failures = 0;
+        if has_report(&mut events) {
+            continue;
         }
+        if let Some(err) = failure {
+            log::warn!(
+                target: "meshcore",
+                "Fetching messages keeps failing, giving up: {}",
+                python_payload(&err)
+            );
+        }
+        until(sessions.changed(), next_report(&mut events)).await;
     }
-    false
 }
 
-/// Waits until the automatic message fetching has to read the queue: the
-/// device reports waiting messages, or a new link's session started.
-/// `false` once the client is gone.
-async fn next_fetch_cause(sub: &mut Subscription, kick: &Notify) -> bool {
-    loop {
-        match until(kick.notified(), sub.recv()).await {
-            None | Some(Some(Event::MessagesWaiting)) => return true,
-            Some(Some(_)) => {}
-            Some(None) => return false,
+/// Whether the device reported messages, among the events received so far.
+fn has_report(events: &mut Subscription) -> bool {
+    std::iter::from_fn(|| events.try_recv()).any(|event| matches!(event, Event::MessagesWaiting))
+}
+
+/// Waits until the device reports messages, or the client is gone.
+async fn next_report(events: &mut Subscription) {
+    while let Some(event) = events.recv().await {
+        if matches!(event, Event::MessagesWaiting) {
+            return;
         }
     }
 }
@@ -1531,8 +1558,9 @@ const NO_ERROR_CODE: &str = "error reply without a code";
 
 /// The payload meshcore_py logs for a command that failed with `err`: the
 /// device's error code, none for an error reply without one, the reason a
-/// reply could not be read (as for a `MSG_SENT` cut short; for other replies
-/// meshcore_py adds their packet type, which the error does not carry), or
+/// reply could not be read (as for a `MSG_SENT` cut short; for others, such as
+/// a message, meshcore_py adds their packet type, which the error does not
+/// carry, and calls most a `parse_error`), or
 /// `no_event_received` for anything else (a timeout or a link that dropped,
 /// which meshcore_py only sees as missing replies).
 fn python_payload(err: &Error) -> String {

@@ -17,22 +17,21 @@ and keeps its command names, event types and payload fields.
 
 ## Status
 
-The library follows meshcore_py 2.3.25 and the companion protocol of firmware
+The library follows meshcore_py 2.3.26 and the companion protocol of firmware
 1.19.0, including paths with 2 and 3 byte hashes per hop. The parser covers
 every response and push code that firmware sends. A parity test runs the same 86
 device frames through meshcore_py and through this library, with channel log
 decryption on, a binary request of each kind waiting for its answer, a sensor's
 push tag bound and four scopes known, and compares the JSON of the resulting
 events and the tag, key prefix and scope they carry; they match except for the
-deliberate fixes listed below. A second one runs 204 cases of commands through
+deliberate fixes listed below. A second one runs 209 cases of commands through
 both, against stand-ins for a device that answer alike (refusing or leaving
 unanswered the same commands where a case says so), and compares the frames they
-write. In 133 cases they write the same frames byte for byte, the random nonce
-of a neighbours request aside (ten of these write none: meshcore_py raises an
-error, this library refuses the input). The other 71 show the differences listed
-below. The size checks assume frames of 176 bytes, which the firmware takes from
-1.16 on; before, it took 172, so there a private message holds at most 159 bytes
-(see `MAX_TEXT_LENGTH`).
+write. In 141 cases they write the same frames byte for byte, the random nonce
+of a neighbours request aside (14 of these write none, as both refuse the
+input). The other 68 show the differences listed below. The size checks assume
+frames of 176 bytes, which the firmware takes from 1.16 on; before, it took 172,
+so there a private message holds at most 159 bytes (see `MAX_TEXT_LENGTH`).
 
 Serial and TCP are tested end to end against a simulated device on a pseudo
 terminal and on a local socket, BLE (feature `ble`, through BlueZ and on Linux
@@ -143,9 +142,9 @@ async fn main() -> meshcore::Result<()> {
 }
 ```
 
-Like meshcore_py, the client counts the frames it sends and receives over TCP.
-When the next frame would be the fifth more sent than received, it takes the
-link for dead instead of sending, and reports `tcp_no_response`.
+Like meshcore_py, the client counts the frames it sends over TCP since the last
+one it received. When the next would be the fifth, it takes the link for dead
+instead of sending it, and reports `tcp_no_response`.
 
 From firmware 1.17 on a companion can serve several links at once (such as BLE
 and WiFi, depending on the build) and sends every frame over all of them. With
@@ -210,10 +209,17 @@ link to the device, such as another program's.
 one per write (with response) and one per notification; a write that takes
 longer than 10 s takes the link down, as in meshcore_py.
 
+On every link the client starts a session, as meshcore_py does: with
+`APP_START`, which the device has to answer within 2 s (an automatic reconnect
+goes on without an answer), and a device query. From that query on until it
+restarts, the device adds the SNR to the messages it receives (firmware 1.4 and
+later). `connect` returns the answer to `APP_START`; the one to the query comes
+as an event, for which `connect` waits 2 s at most.
+
 `Options` holds the default command timeout (15 s), automatic reconnecting (off;
-up to 3 attempts a second apart, a new link starts with `APP_START` again) and
-the event buffer (1024 events per subscriber, which is also the least). Other
-links can implement `Transport` and go to `MeshCore::new`.
+up to 3 attempts a second apart, a new link starts a new session) and the event
+buffer (1024 events per subscriber, which is also the least). Other links can
+implement `Transport` and go to `MeshCore::new`.
 
 ## Commands
 
@@ -355,19 +361,19 @@ once the attempts have failed, or when a `disconnect` or `connect` ends them.
 
 The library logs through the `log` crate with the target `meshcore`. Where
 meshcore_py logs the same case at info level or above, the message has its
-wording (spelling included), so a program shows the lines a meshcore_py
-program would show. A command without a link fails at once with
-`Error::NotConnected` and logs nothing, where meshcore_py tries to send and
-logs that the transport is not connected. Input the library refuses before
-sending comes back as `Error::InvalidArgument` without a line either.
-meshcore_py logs a trace path it cannot read and sends most other such input,
-after which `send_msg_with_retry` logs the device's refusal of each attempt.
-Some cases meshcore_py does not log at that level get lines of the library's
-own, such as a lost link. A frame or remote answer the library cannot read is
-logged with meshcore_py's error line for it, also where meshcore_py logs
-nothing at that level (it fills in zeros for the missing bytes or skips the
-frame). A status, subscription, regions or owner answer, for which meshcore_py
-has no such line, and a push cut short of a subscription made with
+wording (spelling included), so a program shows the lines a meshcore_py program
+would show. A command without a link fails at once with `Error::NotConnected`
+and logs nothing, where meshcore_py tries to send and logs that the transport is
+not connected. Input the library refuses before sending comes back as
+`Error::InvalidArgument` without a line either. meshcore_py logs a trace path it
+cannot read and, in `send_msg_with_retry`, a message that is too long; most
+other such input it sends, after which `send_msg_with_retry` logs the device's
+refusal of each attempt. Some cases meshcore_py does not log at that level get
+lines of the library's own, such as a lost link. A frame or remote answer the
+library cannot read is logged with meshcore_py's error line for it, also where
+meshcore_py logs nothing at that level (it fills in zeros for the missing bytes
+or skips the frame). A status, subscription, regions or owner answer, for which
+meshcore_py has no such line, and a push cut short of a subscription made with
 `telemetry_subscribe`, which it reads with the bytes there are, get one in the
 form of those (`Error parsing binary STATUS response: ...`).
 
@@ -383,9 +389,9 @@ meshcore_py leaves a gap:
 - `set_radio` rounds the frequency to whole kHz and the bandwidth to whole Hz;
   meshcore_py cuts off the rest after a float multiplication and sends 869462
   kHz for 869.4625 MHz and 512001 kHz for 512.002 MHz.
-- `confirm_factory_reset` sends the command with the `reset` text the firmware
-  requires; meshcore_py sends the bare command, which the firmware rejects as
-  unsupported.
+- `confirm_factory_reset` takes a missing answer for done once the command went
+  out, as the firmware turns its links off before it erases the device (from
+  1.17 on it never answers); meshcore_py returns an error then.
 - MMA readings from sensors use the firmware's LPP table (humidity has 2 bytes
   in 0.1 % steps, voltage and current are unsigned), not the CayenneLPP one;
   meshcore_py takes voltages above 327.67 V and currents above 32.767 A for
@@ -462,12 +468,10 @@ meshcore_py leaves a gap:
   frequencies and bandwidths LoRa does not use 1 kHz or 1 Hz lower).
   meshcore_py updates its self info only for the settings of
   `CMD_SET_OTHER_PARAMS` and takes the others from the next `APP_START`.
-- `start_auto_message_fetching` empties the device's message queue right away
-  and again after every `connect` and automatic reconnect, as the device
-  reports only messages that arrive while an app is connected; meshcore_py
-  fetches one message at the start and the rest only after the next
-  `MESSAGES_WAITING`, so messages that came during a reconnect wait for the
-  next new one.
+- Automatic message fetching reads the device's queue again after every
+  `connect` too, as the device reports only messages that arrive while an app is
+  connected; meshcore_py does so after an automatic reconnect only, so messages
+  that came before a `connect` wait for the next new one.
 - `send_login_sync` returns `Error::LoginFailed` as soon as the device reports
   a refused login; meshcore_py waits for a successful login only and runs into
   its timeout. (Repeaters, room servers and sensors with firmware 1.18 and 1.19
@@ -587,15 +591,14 @@ meshcore_py leaves a gap:
   advertises a shorter name, the firmware leaves the rest of the old one
   behind that NUL; meshcore_py removes the NUL bytes and shows that rest as
   part of the name.
-- A command longer than the 176 bytes the firmware takes is refused before it
-  is sent; meshcore_py sends it, and the firmware cuts it short over serial and
-  Ethernet and drops it over BLE and WiFi.
-- A text the firmware would not send whole is refused too: a private message
-  or CLI command to a node over 160 bytes (`MAX_TEXT_LENGTH`; a private
-  message from its fifth attempt on over 158), which the firmware answers
-  with `ERR_CODE_TABLE_FULL`, a channel message that does not fit 160 bytes
-  together with the node name and `": "`, and a login password over 15 bytes;
-  the firmware cuts these two short.
+- A text the firmware would not send whole is refused before it is sent. As long
+  as the command fits a frame, meshcore_py does so only for a private message
+  over 160 bytes (`MAX_TEXT_LENGTH`), for which its `send_msg_with_retry`
+  returns `None` as for one without an ACK. It sends a private message over 158
+  bytes from its fifth attempt on and a CLI command to a node over 160, which
+  the firmware answers with `ERR_CODE_TABLE_FULL`, a channel message that does
+  not fit 160 bytes together with the node name and `": "`, and a login password
+  over 15 bytes; the firmware cuts these two short.
 - Input the firmware would answer as an unknown command is refused as well:
   an empty private message, node name or CLI command to a node, a CLI command
   on the device (`run_cli_command`) under 2 bytes, a custom variable whose
@@ -684,10 +687,12 @@ meshcore_py leaves a gap:
   before the new one comes up; meshcore_py's serial and TCP connections open a
   second link next to the first, and it reports only the new one.
 - A `disconnect` or another `connect` that comes in while a `connect` opens its
-  link counts, and the first one fails with `Error::NotConnected`. meshcore_py
-  opens that link all the same: with another `connect` both report
-  `connected`, and a `disconnect` closes the link once it is open and reports
-  it gone (`manual_disconnect`) although it never reported it up. A
+  link or starts the session counts, and the first one fails with
+  `Error::NotConnected` or `Error::ConnectionLost`. meshcore_py opens that link
+  all the same: with another `connect` both report `connected`, and a
+  `disconnect` closes the link once it is open and reports it gone
+  (`manual_disconnect`) although it never reported it up. When the call comes in
+  during the device query, its first `connect` returns as if it had worked. A
   `disconnect` or `connect` that comes in while the client reconnects reports
   the connection gone; meshcore_py reports nothing then, unless a `disconnect`
   comes while an attempt opens a link, which it then closes and reports gone

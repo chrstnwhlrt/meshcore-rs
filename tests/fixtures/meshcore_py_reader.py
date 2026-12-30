@@ -1,10 +1,11 @@
 """Feeds device frames through meshcore_py's MessageReader and prints one JSON
 line per event, the reference the parity test (tests/parity.rs) compares with:
 its type, its payload and those of its attributes that the methods of `Event`
-give (`tag()`, `pubkey_prefix()`, `scope()`). Channel log decryption is on, binary requests of every typed kind are
-pending, a sensor's push tag is bound as telemetry_subscribe binds it (as
-the parity test sends them first), and four scopes are known: #north and
-#south by name, #twin-a and #twin-b with the same key of their own.
+give (`tag()`, `pubkey_prefix()`, `scope()`). Channel log decryption is on,
+binary requests of every typed kind are pending, a sensor's push tag is bound
+as telemetry_subscribe binds it (as the parity test sends them first), and four
+scopes are known: #north and #south by name, #twin-a and #twin-b with the same
+key of their own.
 
 Regenerate the fixtures after updating meshcore_py:
 

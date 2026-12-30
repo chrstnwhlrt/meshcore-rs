@@ -1,6 +1,7 @@
 //! The connection against rules that hold in whatever order connects,
 //! disconnects, lost links and commands come in, on a device that may leave
-//! `APP_START` unanswered, refuse to be opened or take long to close.
+//! `APP_START` or the device query unanswered, refuse to be opened or take long
+//! to close.
 //!
 //! Every step of the device takes a multiple of 10 ms and call k of a plan
 //! starts at 10 * n + k ms, so it is always clear which of two came first.
@@ -10,7 +11,7 @@ mod common;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use common::{KEY, Random, poll_once, self_info_frame};
+use common::{KEY, Random, device_info_frame, poll_once, self_info_frame};
 use meshcore::transport::BoxFuture;
 use meshcore::{Error, Event, FrameWriter, Link, LinkEvent, MeshCore, Options, Transport};
 use tokio::sync::mpsc;
@@ -74,6 +75,8 @@ impl Call {
 struct World {
     /// Links on which `APP_START` gets no answer.
     silent: u16,
+    /// Links on which the device query gets none.
+    no_info: u16,
     /// Links that take long to close.
     slow: u16,
     /// Opens that fail.
@@ -89,6 +92,7 @@ impl World {
         };
         Self {
             silent: bits(),
+            no_info: bits(),
             slow: bits(),
             refused: bits(),
         }
@@ -203,6 +207,8 @@ impl FrameWriter for Writer {
                 match frame[0] {
                     1 if has(seen.world.silent, link - 1) => return Ok(()),
                     1 => self_info_frame("Node"),
+                    22 if has(seen.world.no_info, link - 1) => return Ok(()),
+                    22 => device_info_frame(1),
                     10 if seen.messages_wait => {
                         seen.messages.push(Instant::now());
                         // a private message, its number as the sender's time
@@ -398,6 +404,39 @@ impl Outcome {
         seen.links.iter().any(|link| link.1 && within(link.0))
     }
 
+    /// The commands that went out on a link (counted from 1).
+    fn commands_on(&self, link: usize) -> Vec<u8> {
+        let seen = self.radio.seen();
+        let on_it = seen.frames.iter().filter(|frame| frame.1 == link);
+        on_it.map(|frame| frame.2).collect()
+    }
+
+    /// A session starts with `APP_START` and the device query. Before them may
+    /// come a command that had its turn already.
+    fn sessions_start_as_they_should(&self) {
+        for link in 1..=self.radio.link() {
+            let commands = self.commands_on(link);
+            let query = commands.iter().position(|&command| command == 22);
+            self.rule(
+                query.is_none_or(|at| at > 0 && commands[at - 1] == 1),
+                "nothing gets between APP_START and the device query",
+            );
+        }
+        for done in &self.done {
+            if done.call.connects() && !done.given_up && done.error.is_none() {
+                let own = {
+                    let links = &self.radio.seen().links;
+                    links.iter().rposition(|link| link.0 <= done.end)
+                };
+                let commands = self.commands_on(1 + own.unwrap());
+                self.rule(
+                    commands.contains(&22) || self.dropped(done.start, Some(done.end)),
+                    "a connect that works has asked for the device info",
+                );
+            }
+        }
+    }
+
     /// The call of `connect` or `disconnect` that came in last counts.
     fn the_last_one_counts(&self) {
         let world = self.plan.world;
@@ -570,6 +609,7 @@ async fn run(plan: Plan) {
     // two for a link that is up, one for the fetching
     let expected = 2 * usize::from(outcome.connected) + usize::from(outcome.fetching());
     outcome.rule(running == expected, "no task is left over");
+    outcome.sessions_start_as_they_should();
     outcome.the_last_one_counts();
     outcome.each_call_ends_as_it_should();
     let received = outcome.the_reports_fit(&mut events);

@@ -91,14 +91,14 @@ pub(crate) const LINK_CAPACITY: usize = 256;
 /// at once unless its buffer is full: the device has stopped reading.
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Reads a framed byte stream into link events until it ends. `received`
-/// counts the frames (the TCP transport's liveness check uses it); `name`
-/// prefixes the close reason.
+/// Reads a framed byte stream into link events until it ends. Every frame sets
+/// `unanswered` back to 0 (the TCP transport counts the frames it sends there);
+/// `name` prefixes the close reason.
 pub(crate) fn spawn_stream_reader<R>(
     mut reader: R,
     events: mpsc::Sender<LinkEvent>,
     name: &'static str,
-    received: Option<Arc<AtomicU32>>,
+    unanswered: Option<Arc<AtomicU32>>,
 ) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -112,8 +112,8 @@ where
                 Ok(n) => {
                     log::trace!(target: "meshcore", "received {n} bytes");
                     for frame in decoder.feed(&buf[..n]) {
-                        if let Some(counter) = &received {
-                            counter.fetch_add(1, Ordering::Relaxed);
+                        if let Some(count) = &unanswered {
+                            count.store(0, Ordering::Relaxed);
                         }
                         if events.send(LinkEvent::Frame(frame)).await.is_err() {
                             return;
